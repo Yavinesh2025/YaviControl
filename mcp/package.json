@@ -1,0 +1,17 @@
+{
+  "name": "yavicontrol-mcp",
+  "version": "1.0.0",
+  "private": true,
+  "description": "MCP server that bridges Claude Code to the YaviControl Chrome extension for browser control.",
+  "type": "module",
+  "main": "server.js",
+  "bin": {
+    "yavicontrol-mcp": "server.js"
+  },
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.0.4"
+  }
+}

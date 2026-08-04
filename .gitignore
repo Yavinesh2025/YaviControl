@@ -1,0 +1,36 @@
+# Dependencies
+node_modules/
+
+# Logs
+*.log
+npm-debug.log*
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Editors
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Environment
+.env
+.env.local
+.env.*.local
+
+# Chrome extension packaging
+# The .pem is the private half of the key that pins the extension ID. Losing it
+# only blocks signing a .crx — the ID itself lives in extension/manifest.json.
+*.zip
+*.crx
+*.pem
+
+# Local agent/session tooling
+.remember/
+.agents/
+
+# Screenshots produced by the CLI
+yavicontrol-screenshot.png

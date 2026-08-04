@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>YaviControl</title>
+    <link rel="stylesheet" href="styles.css">
+  </head>
+  <body>
+    <main id="app" class="popup-shell" aria-busy="true">
+      <header class="app-header">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">YC</span>
+          <div>
+            <h1>YaviControl</h1>
+            <p class="brand-subtitle">Local browser bridge</p>
+          </div>
+        </div>
+
+        <div id="state" class="status-badge" data-state="checking" role="status" aria-live="polite" aria-atomic="true">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="stateLabel">Checking</span>
+        </div>
+      </header>
+
+      <section class="connection-card" aria-labelledby="connectionTitle">
+        <div class="connection-copy">
+          <p class="eyebrow">Bridge status</p>
+          <h2 id="connectionTitle">Checking connection…</h2>
+          <p id="details" class="details">Reading the saved connection settings.</p>
+        </div>
+        <button id="reconnect" class="button button--primary" type="button" disabled>
+          Reconnect
+        </button>
+      </section>
+
+      <form id="settingsForm">
+        <fieldset id="settingsFieldset" disabled>
+          <legend>Connection settings</legend>
+
+          <div class="field">
+            <label for="bridgeUrl">Bridge URL</label>
+            <input
+              id="bridgeUrl"
+              type="url"
+              inputmode="url"
+              autocomplete="off"
+              autocapitalize="none"
+              spellcheck="false"
+              required
+              aria-describedby="bridgeUrlHelp bridgeUrlError"
+              placeholder="ws://127.0.0.1:32177/ws"
+            >
+            <p id="bridgeUrlHelp" class="field-help">Use a local WebSocket address ending in <code>/ws</code>.</p>
+            <p id="bridgeUrlError" class="field-error" role="alert" hidden></p>
+          </div>
+
+          <label class="switch-row" for="autoReconnect">
+            <span class="switch-control">
+              <input id="autoReconnect" type="checkbox">
+              <span class="switch-track" aria-hidden="true"></span>
+            </span>
+            <span class="switch-copy">
+              <span class="switch-title">Auto reconnect</span>
+              <span class="switch-description">Keep trying when the bridge restarts or Chrome wakes.</span>
+            </span>
+          </label>
+
+          <div class="form-actions">
+            <button id="save" class="button button--primary" type="submit" disabled>Save changes</button>
+            <button id="reset" class="button button--secondary" type="button" disabled>Discard</button>
+          </div>
+        </fieldset>
+      </form>
+
+      <p id="feedback" class="feedback" role="status" aria-live="polite" aria-atomic="true"></p>
+
+      <details class="help-panel">
+        <summary>Connection help</summary>
+        <div class="help-content">
+          <p>If the bridge is offline, start it from the YaviControl project folder:</p>
+          <div class="command-row">
+            <code>node bridge/server.js</code>
+            <button id="copyCommand" class="copy-button" type="button" aria-label="Copy bridge start command">Copy</button>
+          </div>
+          <p>Then return here and choose <strong>Reconnect</strong>.</p>
+        </div>
+      </details>
+
+      <footer class="app-footer">
+        <span class="local-only"><span aria-hidden="true">●</span> Localhost only</span>
+        <span>Version <span id="version">—</span></span>
+      </footer>
+    </main>
+    <script src="popup.js"></script>
+  </body>
+</html>

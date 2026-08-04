@@ -1,0 +1,660 @@
+#!/usr/bin/env node
+
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const http = require("node:http");
+const net = require("node:net");
+const path = require("node:path");
+const vm = require("node:vm");
+const { spawn, spawnSync } = require("node:child_process");
+
+const root = path.resolve(__dirname, "..");
+const checks = {};
+let bridgeProcess = null;
+let bridgeSpawnError = null;
+
+async function main() {
+  testStaticUxContract();
+  await testPopupStateManagement();
+  await testBackgroundReconnectBehavior();
+  await testBrowserCommandsHonorTabId();
+  await testBridgeHandshakeGate();
+
+  console.log(JSON.stringify({
+    ok: true,
+    message: "YaviControl regression tests passed.",
+    checks
+  }, null, 2));
+}
+
+function testStaticUxContract() {
+  const html = read("extension/popup.html");
+  const css = read("extension/styles.css");
+  const popup = read("extension/popup.js");
+  const background = read("extension/background.js");
+
+  assert(html.includes('<form id="settingsForm">'), "Popup must use a form.");
+  assert(html.includes('aria-live="polite"'), "Popup must expose a polite live region.");
+  assert(html.includes('aria-describedby="bridgeUrlHelp bridgeUrlError"'), "URL help and error must be associated.");
+  assert(css.includes(":focus-visible"), "Popup must show keyboard focus.");
+  assert(css.includes("prefers-reduced-motion"), "Popup must respect reduced motion.");
+  assert(!popup.includes("setInterval("), "Popup polling must be single-flight.");
+  assert(popup.includes("dirty") && popup.includes("savedSettings"), "Popup must track unsaved edits.");
+  assert(!background.includes("try { el.click(); }"), "Synthetic click must not double-activate.");
+  assert(background.includes("bridgeMessageQueue"), "Extension commands must be serialized.");
+  assert(background.includes("INTERNAL_STORAGE_KEYS"), "Automation commands must preserve connection settings.");
+  assert(background.includes('"Page.captureScreenshot"'), "Screenshots must fall back to CDP readback.");
+  checks.staticUxContract = true;
+}
+
+async function testPopupStateManagement() {
+  const elements = new Map();
+  for (const id of [
+    "app", "state", "stateLabel", "connectionTitle", "details", "settingsForm",
+    "settingsFieldset", "bridgeUrl", "bridgeUrlError", "autoReconnect", "save",
+    "reset", "reconnect", "feedback", "copyCommand", "version"
+  ]) {
+    elements.set(id, new FakeElement(id));
+  }
+
+  const saved = {
+    connected: false,
+    connecting: false,
+    bridgeUrl: "ws://127.0.0.1:32177/ws",
+    autoReconnect: false,
+    lastConnectedAt: null,
+    lastError: "WebSocket connection failed."
+  };
+  const document = {
+    visibilityState: "visible",
+    querySelector(selector) {
+      return elements.get(selector.replace(/^#/, ""));
+    },
+    addEventListener() {}
+  };
+  const context = vm.createContext({
+    console,
+    document,
+    window: { addEventListener() {} },
+    navigator: { clipboard: { writeText: async () => {} } },
+    chrome: {
+      runtime: {
+        getManifest: () => ({ version: "1.0.0" }),
+        sendMessage: async (message) => {
+          if (message.type === "status") return { ok: true, status: { ...saved } };
+          if (message.type === "settings") {
+            saved.bridgeUrl = message.bridgeUrl;
+            saved.autoReconnect = message.autoReconnect;
+            return { ok: true, settings: { ...saved } };
+          }
+          if (message.type === "reconnect") {
+            return { ok: true, status: { ...saved, connecting: true } };
+          }
+          return { ok: false, error: { message: "Unexpected message." } };
+        }
+      }
+    },
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    URL,
+    Intl,
+    Date,
+    Event: class Event {
+      constructor(type) {
+        this.type = type;
+      }
+    }
+  });
+
+  vm.runInContext(read("extension/popup.js"), context, { filename: "popup.js" });
+  await flush();
+  await flush();
+
+  const bridgeUrl = elements.get("bridgeUrl");
+  const autoReconnect = elements.get("autoReconnect");
+  const fieldset = elements.get("settingsFieldset");
+  const save = elements.get("save");
+  const reset = elements.get("reset");
+  const reconnect = elements.get("reconnect");
+
+  assert(bridgeUrl.value === saved.bridgeUrl, "Popup must hydrate the saved bridge URL.");
+  assert(autoReconnect.checked === false, "Popup must hydrate a disabled auto-reconnect setting.");
+  assert(fieldset.disabled === false, "Settings must unlock after hydration.");
+
+  const editedValue = "ws://localhost:45678/ws";
+  bridgeUrl.value = editedValue;
+  await bridgeUrl.dispatch("input");
+  assert(save.disabled === false, "Valid edits must enable Save.");
+  assert(reconnect.disabled === true, "Reconnect must not ignore unsaved edits.");
+
+  await context.refreshStatus();
+  assert(bridgeUrl.value === editedValue, "Status refresh must not overwrite an edit.");
+
+  await reset.dispatch("click");
+  assert(bridgeUrl.value === saved.bridgeUrl, "Discard must restore the saved URL.");
+  assert(reconnect.disabled === false, "Reconnect must be available after discarding edits.");
+
+  bridgeUrl.value = "https://example.com/ws";
+  context.validateBridgeUrl({ showError: true });
+  assert(bridgeUrl.getAttribute("aria-invalid") === "true", "Invalid remote URLs must be marked.");
+  assert(elements.get("bridgeUrlError").hidden === false, "Invalid URL feedback must be visible.");
+  checks.popupStateManagement = true;
+}
+
+async function testBackgroundReconnectBehavior() {
+  const sockets = [];
+  const stored = {
+    bridgeUrl: "ws://127.0.0.1:32177/ws",
+    autoReconnect: true
+  };
+
+  class FakeWebSocket {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSED = 3;
+
+    constructor(url) {
+      this.url = url;
+      this.readyState = FakeWebSocket.CONNECTING;
+      this.listeners = new Map();
+      sockets.push(this);
+    }
+
+    addEventListener(type, listener) {
+      this.listeners.set(type, listener);
+    }
+
+    close() {
+      this.readyState = FakeWebSocket.CLOSED;
+      this.listeners.get("close")?.();
+    }
+
+    send() {}
+  }
+
+  const event = () => ({ addListener() {}, removeListener() {} });
+  const chrome = {
+    runtime: {
+      id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      getManifest: () => ({ version: "1.0.0" }),
+      onInstalled: event(),
+      onStartup: event(),
+      onMessage: event()
+    },
+    storage: {
+      local: {
+        async get(defaults) {
+          if (Array.isArray(defaults)) {
+            return Object.fromEntries(defaults.filter((key) => key in stored).map((key) => [key, stored[key]]));
+          }
+          return { ...defaults, ...stored };
+        },
+        async set(values) {
+          Object.assign(stored, values);
+        }
+      }
+    },
+    alarms: { create() {}, onAlarm: event() },
+    tabs: {
+      onCreated: event(),
+      onUpdated: event(),
+      onRemoved: event()
+    },
+    windows: { onCreated: event() },
+    webNavigation: { onCommitted: event() },
+    debugger: { onDetach: event() },
+    action: {
+      setBadgeText: async () => {},
+      setBadgeBackgroundColor: async () => {},
+      setTitle: async () => {}
+    }
+  };
+
+  const context = vm.createContext({
+    console,
+    chrome,
+    WebSocket: FakeWebSocket,
+    URL,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval
+  });
+  vm.runInContext(read("extension/background.js"), context, { filename: "background.js" });
+  await flush();
+  await flush();
+  assert(sockets.length === 1, "Background must create its initial bridge socket.");
+
+  await context.handleRuntimeMessage({
+    type: "settings",
+    bridgeUrl: stored.bridgeUrl,
+    autoReconnect: false
+  });
+  assert(stored.autoReconnect === false, "Auto reconnect setting must persist.");
+
+  await context.handleRuntimeMessage({ type: "reconnect" });
+  assert(sockets.length === 2, "Manual reconnect must create a socket while auto reconnect is disabled.");
+  const status = await context.handleRuntimeMessage({ type: "status" });
+  assert(status.status.autoReconnect === false, "Status must return the saved auto-reconnect setting.");
+  assert(status.status.connecting === true, "Forced manual reconnect must report a connecting state.");
+
+  await assertRejects(
+    () => context.handleRuntimeMessage({
+      type: "settings",
+      bridgeUrl: "ws://example.com:32177/ws",
+      autoReconnect: true
+    }),
+    "Remote bridge URL must be rejected."
+  );
+  checks.backgroundReconnect = true;
+}
+
+// browser_* commands must act on params.tabId when provided (falling back to
+// the active tab only when it is omitted), and must fail loudly on a dead
+// tabId instead of silently hitting whatever tab the user is looking at.
+async function testBrowserCommandsHonorTabId() {
+  const tabs = new Map([
+    [1, { id: 1, active: true,  status: "complete", url: "https://user.example/", title: "User tab", windowId: 10 }],
+    [2, { id: 2, active: false, status: "complete", url: "about:blank", title: "Worker tab", windowId: 10 }]
+  ]);
+  const updates = [];
+  const scriptTargets = [];
+
+  const event = () => ({ addListener() {}, removeListener() {} });
+  const chrome = {
+    runtime: {
+      id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      getManifest: () => ({ version: "1.0.0" }),
+      onInstalled: event(),
+      onStartup: event(),
+      onMessage: event()
+    },
+    storage: {
+      local: {
+        async get(defaults) { return Array.isArray(defaults) ? {} : { ...defaults }; },
+        async set() {}
+      }
+    },
+    alarms: { create() {}, onAlarm: event() },
+    tabs: {
+      onCreated: event(),
+      onUpdated: event(),
+      onRemoved: event(),
+      async query(filter) {
+        return [...tabs.values()].filter((tab) => !filter.active || tab.active);
+      },
+      async get(tabId) {
+        const tab = tabs.get(tabId);
+        if (!tab) throw new Error(`No tab with id: ${tabId}.`);
+        return tab;
+      },
+      async update(tabId, props) {
+        updates.push({ tabId, props });
+        Object.assign(tabs.get(tabId), props);
+        return tabs.get(tabId);
+      }
+    },
+    scripting: {
+      async executeScript({ target, func, args }) {
+        scriptTargets.push(target.tabId);
+        const tab = tabs.get(target.tabId);
+        return [{ result: { url: tab.url, title: tab.title, text: `text of tab ${tab.id}` } }];
+      }
+    },
+    windows: { onCreated: event() },
+    webNavigation: { onCommitted: event() },
+    debugger: { onDetach: event() },
+    action: {
+      setBadgeText: async () => {},
+      setBadgeBackgroundColor: async () => {},
+      setTitle: async () => {}
+    }
+  };
+
+  class IdleWebSocket {
+    constructor() { this.readyState = 0; }
+    addEventListener() {}
+    close() {}
+    send() {}
+  }
+
+  const context = vm.createContext({
+    console,
+    chrome,
+    WebSocket: IdleWebSocket,
+    URL,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval
+  });
+  vm.runInContext(read("extension/background.js"), context, { filename: "background.js" });
+
+  // Explicit tabId → the requested tab, even though tab 1 is active.
+  await context.executeCommand("browser_navigate", { url: "https://example.com/worker", tabId: 2 });
+  assert(updates.length === 1 && updates[0].tabId === 2,
+    "browser_navigate must navigate the requested tabId, not the active tab.");
+  assert(tabs.get(1).url === "https://user.example/",
+    "browser_navigate with tabId must leave the active tab untouched.");
+
+  const content = await context.executeCommand("browser_get_content", { tabId: 2 });
+  assert(scriptTargets.at(-1) === 2 && content.text === "text of tab 2",
+    "browser_get_content must read the requested tabId.");
+
+  // No tabId → active tab (existing behavior preserved).
+  await context.executeCommand("browser_navigate", { url: "https://example.com/active" });
+  assert(updates.at(-1).tabId === 1,
+    "browser_navigate without tabId must still target the active tab.");
+
+  // Dead tabId → loud failure, never a silent active-tab fallback.
+  await assertRejects(
+    () => context.executeCommand("browser_navigate", { url: "https://example.com/", tabId: 99 }),
+    "browser_navigate must reject an unknown tabId instead of falling back to the active tab."
+  );
+
+  checks.browserCommandsHonorTabId = true;
+}
+
+async function testBridgeHandshakeGate() {
+  const port = await findFreePort();
+  let output = "";
+  bridgeProcess = spawn(process.execPath, [path.join(root, "bridge/server.js")], {
+    cwd: root,
+    env: { ...process.env, YAVICONTROL_PORT: String(port) },
+    stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true
+  });
+  bridgeProcess.stdout.on("data", (chunk) => { output += String(chunk); });
+  bridgeProcess.stderr.on("data", (chunk) => { output += String(chunk); });
+  bridgeProcess.on("error", (error) => { bridgeSpawnError = error; });
+  await waitForHealth(port, output);
+
+  const denied = await attemptUpgrade(port);
+  assert(denied.statusCode === 403, "WebSocket upgrade without an extension Origin must be rejected.");
+
+  const accepted = await attemptUpgrade(
+    port,
+    "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  );
+  assert(accepted.statusCode === 101, "Valid extension Origin must reach the hello gate.");
+  const health = await requestJson(port, "/health");
+  assert(health.extension.connected === false, "Socket must not count as connected before a valid hello.");
+
+  accepted.socket.write(maskedTextFrame(JSON.stringify({
+    type: "hello",
+    name: "YaviControl",
+    extensionId: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    version: "1.0.0",
+    capabilities: []
+  })));
+  await waitForConnectionCount(port, 1);
+
+  const second = await attemptUpgrade(
+    port,
+    "chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  );
+  second.socket.write(maskedTextFrame(JSON.stringify({
+    type: "hello",
+    name: "YaviControl",
+    extensionId: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    version: "1.0.0",
+    capabilities: []
+  })));
+  const multiHealth = await waitForConnectionCount(port, 2);
+  assert(
+    multiHealth.extension.sessions.every((session) => session.sessionId),
+    "Every connected extension must receive a selectable session ID."
+  );
+
+  const ambiguous = await requestRaw(port, "POST", "/command", {
+    "Content-Type": "application/json"
+  }, JSON.stringify({ command: "meta.capabilities", params: {} }));
+  assert(ambiguous.statusCode === 409, "Commands must not guess when multiple sessions are connected.");
+
+  const doctor = spawnSync(process.execPath, [path.join(root, "tools/yavi.js"), "doctor"], {
+    cwd: root,
+    env: { ...process.env, YAVICONTROL_PORT: String(port) },
+    encoding: "utf8",
+    windowsHide: true
+  });
+  assert(doctor.status === 1, "Doctor must require a choice when multiple sessions are connected.");
+  assert(doctor.stdout.includes("2 Chrome sessions"), "Doctor must explain the multi-session action.");
+
+  accepted.socket.destroy();
+  second.socket.destroy();
+  checks.bridgeHandshakeGate = true;
+}
+
+class FakeElement {
+  constructor(id) {
+    this.id = id;
+    this.value = "";
+    this.checked = false;
+    this.disabled = false;
+    this.hidden = false;
+    this.textContent = "";
+    this.dataset = {};
+    this.attributes = new Map();
+    this.listeners = new Map();
+    this.validationMessage = "";
+    this.classList = {
+      values: new Set(),
+      toggle: (name, force) => {
+        if (force) this.classList.values.add(name);
+        else this.classList.values.delete(name);
+      }
+    };
+  }
+
+  get validity() {
+    return { valid: !this.validationMessage };
+  }
+
+  addEventListener(type, listener) {
+    const listeners = this.listeners.get(type) || [];
+    listeners.push(listener);
+    this.listeners.set(type, listeners);
+  }
+
+  async dispatch(type) {
+    const event = { type, preventDefault() {} };
+    for (const listener of this.listeners.get(type) || []) {
+      await listener(event);
+    }
+  }
+
+  click() {
+    return this.dispatch("click");
+  }
+
+  focus() {
+    this.focused = true;
+  }
+
+  setCustomValidity(message) {
+    this.validationMessage = message;
+  }
+
+  setAttribute(name, value) {
+    this.attributes.set(name, String(value));
+  }
+
+  getAttribute(name) {
+    return this.attributes.get(name) || null;
+  }
+
+  removeAttribute(name) {
+    this.attributes.delete(name);
+  }
+}
+
+function attemptUpgrade(port, origin) {
+  return new Promise((resolve, reject) => {
+    const headers = {
+      Connection: "Upgrade",
+      Upgrade: "websocket",
+      "Sec-WebSocket-Version": "13",
+      "Sec-WebSocket-Key": crypto.randomBytes(16).toString("base64")
+    };
+    if (origin) headers.Origin = origin;
+    const request = http.request({
+      host: "127.0.0.1",
+      port,
+      path: "/ws",
+      headers
+    });
+    request.on("upgrade", (response, socket) => {
+      resolve({ statusCode: response.statusCode, socket });
+    });
+    request.on("response", (response) => {
+      response.resume();
+      resolve({ statusCode: response.statusCode, socket: null });
+    });
+    request.on("error", reject);
+    request.end();
+  });
+}
+
+function requestJson(port, pathname) {
+  return new Promise((resolve, reject) => {
+    const request = http.get({ host: "127.0.0.1", port, path: pathname }, (response) => {
+      const chunks = [];
+      response.on("data", (chunk) => chunks.push(chunk));
+      response.on("end", () => {
+        try {
+          resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+        } catch (error) {
+          reject(error);
+        }
+      });
+    });
+    request.on("error", reject);
+  });
+}
+
+function requestRaw(port, method, pathname, headers, body) {
+  return new Promise((resolve, reject) => {
+    const request = http.request({
+      host: "127.0.0.1",
+      port,
+      path: pathname,
+      method,
+      headers: {
+        ...headers,
+        "Content-Length": Buffer.byteLength(body)
+      }
+    }, (response) => {
+      const chunks = [];
+      response.on("data", (chunk) => chunks.push(chunk));
+      response.on("end", () => resolve({
+        statusCode: response.statusCode,
+        body: Buffer.concat(chunks).toString("utf8")
+      }));
+    });
+    request.on("error", reject);
+    request.end(body);
+  });
+}
+
+async function waitForConnectionCount(port, count) {
+  const startedAt = Date.now();
+  while (Date.now() - startedAt < 3000) {
+    const health = await requestJson(port, "/health");
+    if (health.extension?.connectionCount === count) return health;
+    await delay(25);
+  }
+  throw new Error(`Bridge did not report ${count} connected extension session(s).`);
+}
+
+function maskedTextFrame(text) {
+  const payload = Buffer.from(text, "utf8");
+  const mask = crypto.randomBytes(4);
+  let header;
+  if (payload.length < 126) {
+    header = Buffer.from([0x81, 0x80 | payload.length]);
+  } else {
+    header = Buffer.alloc(4);
+    header[0] = 0x81;
+    header[1] = 0x80 | 126;
+    header.writeUInt16BE(payload.length, 2);
+  }
+  const masked = Buffer.alloc(payload.length);
+  for (let index = 0; index < payload.length; index += 1) {
+    masked[index] = payload[index] ^ mask[index % 4];
+  }
+  return Buffer.concat([header, mask, masked]);
+}
+
+async function waitForHealth(port, output) {
+  const startedAt = Date.now();
+  while (Date.now() - startedAt < 10000) {
+    if (bridgeSpawnError) {
+      throw new Error(`Bridge could not start during tests: ${bridgeSpawnError.message}`);
+    }
+    if (bridgeProcess?.exitCode !== null) {
+      throw new Error(`Bridge exited during tests. ${output}`);
+    }
+    const health = await requestJson(port, "/health").catch(() => null);
+    if (health?.ok) return;
+    await delay(50);
+  }
+  throw new Error(`Bridge did not start during tests. ${output}`);
+}
+
+function findFreePort() {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.on("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      server.close((error) => error ? reject(error) : resolve(address.port));
+    });
+  });
+}
+
+async function assertRejects(fn, message) {
+  let rejected = false;
+  try {
+    await fn();
+  } catch {
+    rejected = true;
+  }
+  assert(rejected, message);
+}
+
+function cleanup() {
+  if (!bridgeProcess?.pid) return;
+  if (process.platform === "win32") {
+    spawnSync("taskkill", ["/PID", String(bridgeProcess.pid), "/T", "/F"], {
+      stdio: "ignore",
+      windowsHide: true
+    });
+    return;
+  }
+  try {
+    process.kill(bridgeProcess.pid, "SIGTERM");
+  } catch {
+    // Process already stopped.
+  }
+}
+
+function read(relativePath) {
+  return fs.readFileSync(path.join(root, relativePath), "utf8");
+}
+
+function assert(condition, message) {
+  if (!condition) throw new Error(message);
+}
+
+function flush() {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+main().catch((error) => {
+  console.error(error.stack || error.message || error);
+  process.exitCode = 1;
+}).finally(cleanup);
