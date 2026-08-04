@@ -14,9 +14,14 @@
     "validate": "node tools/validate.js",
     "smoke": "node tools/smoke.js",
     "test": "node tools/test.js",
+    "build:bundle": "node build/bundle.js",
+    "test:build": "node tools/test-build.js",
     "check": "node tools/validate.js && node tools/test.js && node tools/smoke.js"
   },
   "engines": {
     "node": ">=18"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.1"
   }
 }

@@ -448,8 +448,21 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
 
 const initialBridgeCheck = ensureBridgeShared();
 const transport = new StdioServerTransport();
-await server.connect(transport);
-console.error("[yavicontrol-mcp] MCP transport ready; checking the local browser bridge.");
+
+// Startup runs inside an async IIFE rather than using top-level await. The
+// installer build bundles this module to CommonJS, which has no equivalent,
+// and esbuild refuses the file outright. Behaviour is unchanged: connect still
+// completes before the readiness log, and a failure still terminates the
+// process rather than leaving a half-started server.
+void (async () => {
+  try {
+    await server.connect(transport);
+  } catch (error) {
+    console.error("[yavicontrol-mcp] failed to start MCP transport:", error);
+    process.exit(1);
+  }
+  console.error("[yavicontrol-mcp] MCP transport ready; checking the local browser bridge.");
+})();
 
 void initialBridgeCheck.then(async (ready) => {
   if (!ready) {

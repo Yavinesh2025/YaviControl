@@ -32,5 +32,8 @@ desktop.ini
 .remember/
 .agents/
 
+# Build output
+dist/
+
 # Screenshots produced by the CLI
 yavicontrol-screenshot.png

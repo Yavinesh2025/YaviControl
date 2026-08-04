@@ -1,0 +1,37 @@
+#!/usr/bin/env node
+// Verifies the build output: the esbuild bundle exists, is genuinely CommonJS,
+// and carries both command families. Node's SEA format accepts one CommonJS
+// entry point, so an ESM artefact here fails later in a much more confusing way.
+
+const fs = require("node:fs");
+const path = require("node:path");
+
+const root = path.resolve(__dirname, "..");
+const bundlePath = path.join(root, "dist", "yavicontrol.bundle.cjs");
+const checks = {};
+
+checks.bundleExists = fs.existsSync(bundlePath);
+
+if (checks.bundleExists) {
+  const source = fs.readFileSync(bundlePath, "utf8");
+  // esbuild rewrites ESM to CJS; a surviving top-level `import` or
+  // `import.meta` means the format option did not take effect.
+  checks.isCommonJs = !source.includes("import.meta") && !/^\s*import\s+[\w{*]/m.test(source);
+  checks.hasMcpSdk = source.includes("StdioServerTransport") || source.includes("modelcontextprotocol");
+  checks.hasBridge = source.includes("YAVICONTROL_PORT");
+  checks.hasCli = source.includes("yavicontrol");
+  // The point of bundling is to leave 173 MB of node_modules behind.
+  checks.underTenMB = fs.statSync(bundlePath).size < 10 * 1024 * 1024;
+} else {
+  Object.assign(checks, {
+    isCommonJs: false,
+    hasMcpSdk: false,
+    hasBridge: false,
+    hasCli: false,
+    underTenMB: false
+  });
+}
+
+const ok = Object.values(checks).every(Boolean);
+console.log(JSON.stringify({ ok, checks }, null, 2));
+process.exit(ok ? 0 : 1);
