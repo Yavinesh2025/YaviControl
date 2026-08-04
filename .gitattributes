@@ -1,0 +1,11 @@
+# Normalise line endings so Windows checkouts don't show every file as
+# rewritten to contributors on macOS or Linux.
+* text=auto eol=lf
+
+# Windows launchers must keep CRLF or cmd.exe can mis-parse them.
+*.cmd text eol=crlf
+
+# Never munge binaries.
+*.png binary
+*.crx binary
+*.zip binary
