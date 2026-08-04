@@ -154,13 +154,40 @@ in `update.xml` matches `extension/manifest.json`.
    the first implementation task — a spike, before any installer code. If it
    fails, the design degrades to path A and remains shippable.
 2. **SmartScreen.** An unsigned installer triggers "Windows protected your PC",
-   which non-technical users reasonably read as a malware warning. A code
-   signing certificate costs roughly $200–400/year. **Open decision — deferred
-   to the project owner.** Untreated, this suppresses installs.
+   which non-technical users reasonably read as a malware warning.
+   **Decided 2026-08-04: ship unsigned.** No certificate will be purchased for
+   the first release. Accepted consequence: a share of prospective users will
+   abandon the install at that warning, and the true figure is unmeasurable
+   because they never reach any telemetry. Mitigations below.
 3. **SEA plus ESM bundling** is the fiddliest engineering here. The MCP SDK may
    need shims for dynamic imports or `import.meta`.
 
+## Shipping unsigned — mitigations
+
+Free measures that reduce the damage, in descending order of value:
+
+1. **Document the bypass where people download.** A screenshot of the
+   SmartScreen dialog with "More info → Run anyway" circled, in the README and
+   on the release page. Users who are warned in advance proceed; users
+   surprised by it do not.
+2. **Publish SHA-256 checksums** for every release artifact, so the cautious
+   can verify what they downloaded is what you built.
+3. **Prefer GitHub Releases as the only download source.** A `github.com` URL
+   carries more credibility than a personal domain, and the release page shows
+   the commit the build came from.
+4. **Let reputation accrue.** SmartScreen's warning softens as an unchanged
+   binary is downloaded and run without incident. Re-signing or renaming the
+   executable each release resets that progress, so keep the filename stable.
+
+Deliberately not doing: instructing users to disable SmartScreen, or to add an
+antivirus exclusion. Teaching people to switch off security warnings to run
+software from a stranger is bad advice regardless of whether this particular
+binary is safe.
+
 ## Open decisions
 
-- Code signing: purchase a certificate, or ship unsigned and document the
-  SmartScreen bypass.
+None. Code signing resolved 2026-08-04 (ship unsigned).
+
+Worth revisiting later: Azure Trusted Signing is roughly $10/month for
+individuals rather than the $200–400/year of a traditional certificate, if the
+SmartScreen friction proves costly enough to matter.
