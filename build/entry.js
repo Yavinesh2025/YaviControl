@@ -9,7 +9,7 @@
 // there is no script path). Rather than assume either, locate the first
 // argument that matches a known subcommand.
 
-const SUBCOMMANDS = new Set(["bridge", "mcp", "doctor", "cli"]);
+const SUBCOMMANDS = new Set(["bridge", "mcp", "doctor", "cli", "launch-chrome"]);
 
 function parseArgv(argv) {
   for (let i = 1; i < argv.length; i += 1) {
@@ -38,6 +38,14 @@ async function main() {
 
     case "mcp":
       await import("../mcp/server.js");
+      break;
+
+    case "launch-chrome":
+      // mcp/server.js re-invokes the executable with this subcommand when it
+      // needs the managed Chrome profile, because tools/launch-chrome.js does
+      // not exist on disk in a SEA build.
+      process.argv = [process.argv[0], "launch-chrome", ...rest];
+      require("../tools/launch-chrome.js");
       break;
 
     case "doctor":

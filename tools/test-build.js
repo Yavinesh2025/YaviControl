@@ -32,6 +32,41 @@ if (checks.bundleExists) {
   });
 }
 
+// --- Standalone executable ------------------------------------------------
+
+const { spawnSync } = require("node:child_process");
+const exePath = path.join(root, "dist", "yavicontrol.exe");
+
+checks.exeExists = fs.existsSync(exePath);
+
+if (checks.exeExists) {
+  const usage = spawnSync(exePath, [], { encoding: "utf8", windowsHide: true, timeout: 30000 });
+  checks.exePrintsUsage = (usage.stdout || "").includes("Usage: yavicontrol");
+  checks.exeHelpExitsZero = usage.status === 0;
+
+  const typo = spawnSync(exePath, ["brige"], { encoding: "utf8", windowsHide: true, timeout: 30000 });
+  checks.exeTypoExitsOne = typo.status === 1;
+
+  // doctor exercises the whole CLI path inside the binary. It exits non-zero
+  // when nothing is connected, so assert on output rather than status.
+  const doctor = spawnSync(exePath, ["doctor"], { encoding: "utf8", windowsHide: true, timeout: 40000 });
+  checks.exeRunsDoctor = `${doctor.stdout}${doctor.stderr}`.includes("YaviControl doctor");
+} else {
+  Object.assign(checks, {
+    exePrintsUsage: false,
+    exeHelpExitsZero: false,
+    exeTypoExitsOne: false,
+    exeRunsDoctor: false
+  });
+}
+
+// --- SEA-safe subprocess spawning -----------------------------------------
+// Inside a SEA binary there is no bridge/server.js on disk, so the MCP server
+// must re-invoke the executable with a subcommand instead of a script path.
+const mcpSource = fs.readFileSync(path.join(root, "mcp", "server.js"), "utf8");
+checks.mcpDetectsSea = mcpSource.includes("node:sea") || mcpSource.includes("isSea");
+checks.mcpSpawnsSubcommand = mcpSource.includes('"bridge"') && mcpSource.includes('"launch-chrome"');
+
 const ok = Object.values(checks).every(Boolean);
 console.log(JSON.stringify({ ok, checks }, null, 2));
 process.exit(ok ? 0 : 1);

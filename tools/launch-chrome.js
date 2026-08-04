@@ -10,7 +10,18 @@ const os = require("node:os");
 const path = require("node:path");
 const { spawn, spawnSync } = require("node:child_process");
 
-const root = path.resolve(__dirname, "..");
+// In a single-executable build __dirname points inside the bundle, not at a
+// real directory, so the extension has to be located relative to the
+// executable itself — which is where the installer places it.
+const IS_SEA = (() => {
+  try {
+    return require("node:sea").isSea();
+  } catch {
+    return false;
+  }
+})();
+
+const root = IS_SEA ? path.dirname(process.execPath) : path.resolve(__dirname, "..");
 const extensionDir = path.join(root, "extension");
 const bridgeHost = process.env.YAVICONTROL_HOST || "127.0.0.1";
 const bridgePort = Number(process.env.YAVICONTROL_PORT || 32177);

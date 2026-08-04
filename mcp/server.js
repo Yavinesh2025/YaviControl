@@ -17,11 +17,30 @@ import http from "node:http";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { createRequire } from "node:module";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
 const BRIDGE_ENTRY = path.join(ROOT, "bridge", "server.js");
 const LAUNCHER_ENTRY = path.join(ROOT, "tools", "launch-chrome.js");
+
+// Inside a single-executable build there are no .js files on disk, so spawning
+// `node bridge/server.js` cannot work — the executable must re-invoke itself
+// with a subcommand instead. node:sea only exists on newer Node, and running
+// from source on Node 18 is still supported, so probe for it defensively.
+const IS_SEA = (() => {
+  try {
+    return createRequire(import.meta.url)("node:sea").isSea();
+  } catch {
+    return false;
+  }
+})();
+
+// Args and cwd for re-launching ourselves. ROOT is meaningless in a SEA build,
+// so let the child inherit the current working directory there.
+const BRIDGE_SPAWN_ARGS = IS_SEA ? ["bridge"] : [BRIDGE_ENTRY];
+const LAUNCHER_SPAWN_ARGS = IS_SEA ? ["launch-chrome"] : [LAUNCHER_ENTRY];
+const SPAWN_CWD = IS_SEA ? undefined : ROOT;
 
 const PORT = Number(process.env.YAVICONTROL_PORT || 32177);
 const HOST = process.env.YAVICONTROL_HOST || "127.0.0.1";
@@ -140,8 +159,8 @@ async function ensureBridge() {
     return false;
   }
 
-  const child = spawn(process.execPath, [BRIDGE_ENTRY], {
-    cwd: ROOT,
+  const child = spawn(process.execPath, BRIDGE_SPAWN_ARGS, {
+    cwd: SPAWN_CWD,
     env: { ...process.env, YAVICONTROL_HOST: HOST, YAVICONTROL_PORT: String(PORT) },
     detached: true,
     stdio: "ignore",
@@ -199,8 +218,8 @@ async function ensureExtensionConnected() {
   if (await waitForExtensionConnected(8000)) return true;
   if (!autolaunchEnabled()) return false;
   console.error("[yavicontrol-mcp] no extension connected; launching the managed Chrome profile.");
-  const child = spawn(process.execPath, [LAUNCHER_ENTRY], {
-    cwd: ROOT,
+  const child = spawn(process.execPath, LAUNCHER_SPAWN_ARGS, {
+    cwd: SPAWN_CWD,
     env: { ...process.env, YAVICONTROL_HOST: HOST, YAVICONTROL_PORT: String(PORT) },
     detached: true,
     stdio: "ignore",

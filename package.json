@@ -15,6 +15,7 @@
     "smoke": "node tools/smoke.js",
     "test": "node tools/test.js",
     "build:bundle": "node build/bundle.js",
+    "build:exe": "node build/bundle.js && node build/make-exe.js",
     "test:build": "node tools/test-build.js",
     "check": "node tools/validate.js && node tools/test.js && node tools/smoke.js"
   },
@@ -22,6 +23,7 @@
     "node": ">=18"
   },
   "devDependencies": {
-    "esbuild": "^0.28.1"
+    "esbuild": "^0.28.1",
+    "postject": "^1.0.0-alpha.6"
   }
 }
