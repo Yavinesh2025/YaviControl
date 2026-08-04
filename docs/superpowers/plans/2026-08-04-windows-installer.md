@@ -47,15 +47,20 @@ Expected: the XML body, then `200 27952`. If the host is down, restart it:
 node "<scratchpad>/spike/serve.js" &
 ```
 
-- [ ] **Step 2: Write the policy (must be run by the human operator)**
+- [ ] **Step 2: Write the policy (human operator, ELEVATED shell)**
 
-Claude Code's permission classifier blocks registry writes under `Policies`. The operator runs:
+Two separate obstacles, both real:
+
+1. Claude Code's permission classifier blocks registry writes under `Policies`.
+2. Windows grants the logged-in user only `ReadKey` on `HKCU\SOFTWARE\Policies` — `FullControl` belongs to Administrators and SYSTEM. Verified 2026-08-04 by reading the ACL; a control write to a plain `HKCU\SOFTWARE` key succeeded, so the restriction is specific to `Policies`.
+
+So this must be run from an **Administrator PowerShell**:
 
 ```
 powershell -ExecutionPolicy Bypass -File "<scratchpad>\spike\set-policy.ps1"
 ```
 
-Expected output: `Policy written to HKCU:\SOFTWARE\Policies\Google\Chrome\ExtensionSettings\kjgcjhjkedeiliffkaajbmbaenifdcna` followed by the two values.
+Expected output: `SUCCESS - policy written and verified at HKCU:\...` followed by the two values. The script checks for elevation up front, uses `$ErrorActionPreference = "Stop"`, and reads the values back before claiming success — an earlier version reported success while failing, which is why the read-back exists.
 
 - [ ] **Step 3: Launch a throwaway-profile Chrome**
 
@@ -691,7 +696,20 @@ git commit -m "feat: merge yavicontrol into Claude Code MCP config without clobb
 Create `installer/YaviControl.iss`:
 
 ```pascal
-; YaviControl installer. Per-user install: no admin, no UAC prompt.
+; YaviControl installer.
+;
+; HAZARD: this installer elevates, and an elevated process resolves HKCU and
+; {localappdata} against the *elevating* account. If the person running setup is
+; themselves an administrator, UAC keeps the same profile and everything lands
+; correctly. If a standard user elevates by typing a different account's
+; credentials, the Run key, the policy, and the install directory all land in
+; the administrator's profile instead — the install appears to succeed and then
+; nothing works for the actual user.
+;
+; Task 7 must test this case explicitly on a standard user account. If it bites,
+; the fix is to split the install: run unelevated for files, autostart and MCP
+; registration, and shell out to a single elevated helper for the policy write
+; only, passing the real user's SID.
 #define AppName "YaviControl"
 #define AppVersion "1.0.0"
 #define ExtId "kjgcjhjkedeiliffkaajbmbaenifdcna"
@@ -704,7 +722,10 @@ DefaultDirName={localappdata}\{#AppName}
 DefaultGroupName={#AppName}
 OutputDir=..\dist
 OutputBaseFilename=YaviControl-Setup
-PrivilegesRequired=lowest
+; Path B writes under HKCU\SOFTWARE\Policies, which Windows restricts to
+; Administrators even in the user's own hive. Elevation is unavoidable for the
+; automatic extension install. Switch to `lowest` if shipping path A.
+PrivilegesRequired=admin
 ArchitecturesInstallIn64BitMode=x64compatible
 UninstallDisplayIcon={app}\yavicontrol.exe
 WizardStyle=modern
@@ -821,8 +842,12 @@ local user account is the cheapest clean environment.
 
 ## Install
 
-1. Run `YaviControl-Setup.exe`. Confirm **no UAC prompt appears** — this is a
-   per-user install and elevation would indicate a bug.
+1. Run `YaviControl-Setup.exe`.
+   - If built with path B (policy install): **one UAC prompt is expected.**
+     Writing under `HKCU\SOFTWARE\Policies` requires Administrator rights;
+     see the spec's risk section.
+   - If built with path A (manual extension load): **no UAC prompt should
+     appear**, and one would indicate a bug.
 2. Confirm SmartScreen appears (expected, unsigned) and "More info → Run
    anyway" proceeds.
 3. Complete the wizard with "Start YaviControl now" ticked.
@@ -836,6 +861,21 @@ local user account is the cheapest clean environment.
 | MCP registered | open `~/.claude.json` | `mcpServers.yavicontrol` present, **all pre-existing servers intact** |
 | Extension installed | open Chrome, check `chrome://extensions` | YaviControl present, ID `kjgcjhjkedeiliffkaajbmbaenifdcna` |
 | End to end | `"%LOCALAPPDATA%\YaviControl\yavicontrol.exe" doctor` | `[READY] Browser control is available.` |
+
+### Elevated-HKCU test (path B only)
+
+Run the installer **as a standard user who elevates with a different account's
+credentials** — not as an administrator elevating themselves. This is the case
+that breaks silently.
+
+| Check | Expected |
+| --- | --- |
+| Install directory | under the *standard user's* `%LOCALAPPDATA%`, not the admin's |
+| `Run` key | present in the *standard user's* `HKCU` |
+| Policy key | present in the hive Chrome actually reads for that user |
+
+If any land in the administrator's profile, apply the split-install fix noted in
+`installer/YaviControl.iss`.
 
 ## Uninstall
 

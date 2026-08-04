@@ -149,10 +149,25 @@ in `update.xml` matches `extension/manifest.json`.
 
 ## Risks
 
-1. **The `ExtensionSettings` self-hosted `update_url` path is unverified on
-   Chrome 151.** Google has repeatedly tightened off-store installation. This is
-   the first implementation task — a spike, before any installer code. If it
-   fails, the design degrades to path A and remains shippable.
+1. **Policy-based extension install requires administrator rights. Confirmed
+   2026-08-04.** An earlier draft of this spec assumed `HKCU` would allow a
+   per-user, non-elevated policy write. It does not. Windows grants the logged-in
+   user only `ReadKey` on `HKCU\SOFTWARE\Policies`; `FullControl` is reserved to
+   `BUILTIN\Administrators` and `NT AUTHORITY\SYSTEM`. This is deliberate — it
+   prevents a non-admin from self-applying policy — and it applies identically to
+   `HKCU` and `HKLM`. A control write to a plain `HKCU\SOFTWARE` key succeeded,
+   confirming the restriction is specific to the `Policies` subtree.
+
+   Consequence: the installer must request elevation to use path B. One UAC
+   prompt at install time is unremarkable for a Windows installer, so path B
+   remains viable — but "no admin required" is not achievable alongside
+   automatic extension installation. The two are mutually exclusive.
+
+2. **Whether Chrome 151 honours a self-hosted `update_url` is still unverified.**
+   The spike established only that the policy cannot be *written* without
+   elevation; it did not get far enough to learn whether Chrome *accepts* it.
+   This remains the first implementation task and still requires an elevated
+   run. If it fails, the design degrades to path A and remains shippable.
 2. **SmartScreen.** An unsigned installer triggers "Windows protected your PC",
    which non-technical users reasonably read as a malware warning.
    **Decided 2026-08-04: ship unsigned.** No certificate will be purchased for
