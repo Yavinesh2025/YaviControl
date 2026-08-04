@@ -115,7 +115,7 @@ the highest-risk operation in the installer.
 
 | Condition | Behaviour |
 | --- | --- |
-| Port 32177 already in use | Detect during install, offer an alternate port, persist it where both bridge and popup read it. |
+| Port 32177 already in use | Detect during install and offer an alternate. The bridge reads `YAVICONTROL_PORT`; the extension stores its own WebSocket URL in `chrome.storage`. There is currently no shared config, so the installer must set the env var for the autostart entry **and** the popup URL must be updated by hand. Closing that gap — a single config file both sides read — is a prerequisite task, not an installer detail. |
 | Chrome not installed | Warn and continue; the user may install Chrome later. |
 | Elevation declined | Fall back to path A without failing the install. |
 | Policy written, Chrome ignores it | Final step runs `doctor` and reports the real state rather than claiming success. |
@@ -128,7 +128,10 @@ the highest-risk operation in the installer.
 npm run build:installer
   ├─ esbuild  → dist/yavicontrol.bundle.cjs
   ├─ node --experimental-sea-config → dist/yavicontrol.exe
-  ├─ chrome --pack-extension → dist/yavicontrol.crx  (+ update.xml)
+  ├─ chrome --pack-extension → dist/yavicontrol.crx
+  ├─ generate update.xml from extension/manifest.json version
+     (--pack-extension emits only .crx and .pem; the update manifest
+      is authored by the build, not by Chrome)
   └─ iscc installer.iss → dist/YaviControl-Setup.exe
 ```
 
