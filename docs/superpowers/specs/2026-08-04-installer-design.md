@@ -163,11 +163,36 @@ in `update.xml` matches `extension/manifest.json`.
    remains viable — but "no admin required" is not achievable alongside
    automatic extension installation. The two are mutually exclusive.
 
-2. **Whether Chrome 151 honours a self-hosted `update_url` is still unverified.**
-   The spike established only that the policy cannot be *written* without
-   elevation; it did not get far enough to learn whether Chrome *accepts* it.
-   This remains the first implementation task and still requires an elevated
-   run. If it fails, the design degrades to path A and remains shippable.
+2. **Chrome 151 honours the policy but did not download the CRX over plain
+   HTTP. Partial result, 2026-08-04.**
+
+   Observed with the policy written to
+   `HKCU\SOFTWARE\Policies\Google\Chrome\ExtensionSettings\<id>`,
+   `installation_mode = normal_installed`, `update_url` pointing at a localhost
+   HTTP server, and a fresh `--user-data-dir` profile:
+
+   | Signal | Result |
+   | --- | --- |
+   | Chrome requested `update.xml` | **Yes** — once, at profile launch |
+   | Chrome requested the `.crx` | **No** |
+   | Extension in profile `Extensions/` | No — only Chrome's three components |
+   | Extension ID in profile `Preferences` | Absent |
+
+   The manifest fetch is the important half: it proves Chrome read the policy,
+   accepted the `ExtensionSettings` shape, and acted on it. The mechanism is not
+   blocked at the policy layer.
+
+   **Probable cause of the CRX failure — not proven — is the plain-HTTP
+   `codebase` URL.** Chrome requires secure transport for extension payloads.
+   The spike used `http://127.0.0.1:32999` for convenience, which is not the
+   production configuration.
+
+   **This means the spike does not invalidate path B.** Production serves
+   `update.xml` and the `.crx` from GitHub Releases over HTTPS — the exact
+   condition the spike failed to reproduce. The remaining verification is to
+   publish a pre-release and repoint the policy at the HTTPS URL. Until that is
+   done, treat path B as promising but unconfirmed, and keep the path A fallback
+   wired.
 2. **SmartScreen.** An unsigned installer triggers "Windows protected your PC",
    which non-technical users reasonably read as a malware warning.
    **Decided 2026-08-04: ship unsigned.** No certificate will be purchased for
