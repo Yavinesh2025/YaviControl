@@ -435,7 +435,12 @@ function handlePeerMessage(peer, text) {
     return;
   }
 
-  if (message.type === "pong" || message.type === "ping") {
+  if (message.type === "pong") {
+    return;
+  }
+
+  if (message.type === "ping") {
+    peer.sendJson({ type: "pong", at: new Date().toISOString() });
     return;
   }
 

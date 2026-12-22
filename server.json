@@ -1,0 +1,59 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.Yavinesh2025/yavicontrol",
+  "title": "YaviControl for Chrome",
+  "description": "Let Claude Code and Codex control the Chrome you are already signed in to, with 13 browser tools.",
+  "repository": {
+    "url": "https://github.com/Yavinesh2025/YaviControl",
+    "source": "github",
+    "id": "1322962866"
+  },
+  "version": "1.0.2",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "yavicontrol",
+      "version": "1.0.2",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "YAVICONTROL_PORT",
+          "description": "Port of the local bridge. If you change it, save the same port in the extension popup.",
+          "format": "number",
+          "default": "32177",
+          "isRequired": false
+        },
+        {
+          "name": "YAVICONTROL_HOST",
+          "description": "Address of the local bridge. Only this computer is allowed.",
+          "choices": [
+            "127.0.0.1",
+            "localhost"
+          ],
+          "default": "127.0.0.1",
+          "isRequired": false
+        },
+        {
+          "name": "YAVICONTROL_AUTOLAUNCH",
+          "description": "Set to false to stop a separate Chrome profile from opening when no Chrome is connected.",
+          "format": "boolean",
+          "default": "true",
+          "isRequired": false
+        },
+        {
+          "name": "YAVICONTROL_SESSION_ID",
+          "description": "Which Chrome to control when several are connected. The doctor command lists the ids.",
+          "isRequired": false
+        },
+        {
+          "name": "CHROME_PATH",
+          "description": "Path to the Chrome program, if it is not in the usual place when a Chrome profile is opened.",
+          "format": "filepath",
+          "isRequired": false
+        }
+      ]
+    }
+  ]
+}

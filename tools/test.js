@@ -18,6 +18,10 @@ async function main() {
   await testPopupStateManagement();
   await testBackgroundReconnectBehavior();
   await testBrowserCommandsHonorTabId();
+  await testStuckCommands();
+  await testPopupBoxes();
+  await testHiddenWindow();
+  await testMovingPage();
   await testBridgeHandshakeGate();
 
   console.log(JSON.stringify({
@@ -43,6 +47,10 @@ function testStaticUxContract() {
   assert(!background.includes("try { el.click(); }"), "Synthetic click must not double-activate.");
   assert(background.includes("bridgeMessageQueue"), "Extension commands must be serialized.");
   assert(background.includes("INTERNAL_STORAGE_KEYS"), "Automation commands must preserve connection settings.");
+  assert(background.includes("CONNECT_TIMEOUT_MS"), "Extension must time out stalled bridge connections.");
+  assert(background.includes("BRIDGE_RESPONSE_TIMEOUT_MS"), "Extension must detect silent bridge sockets.");
+  assert(background.includes("pulseBridgeKeepAlive"), "Extension must run a heartbeat watchdog.");
+  assert(html.includes('id="autoReconnect" type="checkbox" checked disabled'), "Always-on reconnect must be visibly locked.");
   assert(background.includes('"Page.captureScreenshot"'), "Screenshots must fall back to CDP readback.");
   checks.staticUxContract = true;
 }
@@ -61,7 +69,7 @@ async function testPopupStateManagement() {
     connected: false,
     connecting: false,
     bridgeUrl: "ws://127.0.0.1:32177/ws",
-    autoReconnect: false,
+    autoReconnect: true,
     lastConnectedAt: null,
     lastError: "WebSocket connection failed."
   };
@@ -84,7 +92,7 @@ async function testPopupStateManagement() {
           if (message.type === "status") return { ok: true, status: { ...saved } };
           if (message.type === "settings") {
             saved.bridgeUrl = message.bridgeUrl;
-            saved.autoReconnect = message.autoReconnect;
+            saved.autoReconnect = true;
             return { ok: true, settings: { ...saved } };
           }
           if (message.type === "reconnect") {
@@ -118,7 +126,8 @@ async function testPopupStateManagement() {
   const reconnect = elements.get("reconnect");
 
   assert(bridgeUrl.value === saved.bridgeUrl, "Popup must hydrate the saved bridge URL.");
-  assert(autoReconnect.checked === false, "Popup must hydrate a disabled auto-reconnect setting.");
+  assert(autoReconnect.checked === true, "Popup must show always-on reconnect as enabled.");
+  assert(autoReconnect.disabled === true, "Popup must prevent disabling always-on reconnect.");
   assert(fieldset.disabled === false, "Settings must unlock after hydration.");
 
   const editedValue = "ws://localhost:45678/ws";
@@ -145,7 +154,7 @@ async function testBackgroundReconnectBehavior() {
   const sockets = [];
   const stored = {
     bridgeUrl: "ws://127.0.0.1:32177/ws",
-    autoReconnect: true
+    autoReconnect: false
   };
 
   class FakeWebSocket {
@@ -157,6 +166,7 @@ async function testBackgroundReconnectBehavior() {
       this.url = url;
       this.readyState = FakeWebSocket.CONNECTING;
       this.listeners = new Map();
+      this.sent = [];
       sockets.push(this);
     }
 
@@ -169,7 +179,9 @@ async function testBackgroundReconnectBehavior() {
       this.listeners.get("close")?.();
     }
 
-    send() {}
+    send(payload) {
+      this.sent.push(JSON.parse(payload));
+    }
   }
 
   const event = () => ({ addListener() {}, removeListener() {} });
@@ -202,7 +214,7 @@ async function testBackgroundReconnectBehavior() {
     },
     windows: { onCreated: event() },
     webNavigation: { onCommitted: event() },
-    debugger: { onDetach: event() },
+    debugger: { onDetach: event(), onEvent: event() },
     action: {
       setBadgeText: async () => {},
       setBadgeBackgroundColor: async () => {},
@@ -223,19 +235,34 @@ async function testBackgroundReconnectBehavior() {
   vm.runInContext(read("extension/background.js"), context, { filename: "background.js" });
   await flush();
   await flush();
+  await flush();
   assert(sockets.length === 1, "Background must create its initial bridge socket.");
+  assert(stored.autoReconnect === true, "Startup must repair a legacy disabled reconnect setting.");
+
+  const firstSocket = sockets[0];
+  firstSocket.readyState = FakeWebSocket.OPEN;
+  firstSocket.listeners.get("open")?.();
+  await flush();
+  assert(firstSocket.sent.some((message) => message.type === "hello"), "Open socket must announce the extension.");
+  assert(firstSocket.sent.some((message) => message.type === "ping"), "Open socket must send an immediate heartbeat.");
+
+  firstSocket.listeners.get("message")?.({ data: JSON.stringify({ type: "pong", at: new Date().toISOString() }) });
+  await flush();
+  await flush();
+  const activeStatus = await context.handleRuntimeMessage({ type: "status" });
+  assert(activeStatus.status.lastBridgeActivityAt, "Heartbeat pong must update bridge activity.");
 
   await context.handleRuntimeMessage({
     type: "settings",
     bridgeUrl: stored.bridgeUrl,
     autoReconnect: false
   });
-  assert(stored.autoReconnect === false, "Auto reconnect setting must persist.");
+  assert(stored.autoReconnect === true, "Always-on reconnect must reject attempts to disable it.");
 
   await context.handleRuntimeMessage({ type: "reconnect" });
-  assert(sockets.length === 2, "Manual reconnect must create a socket while auto reconnect is disabled.");
+  assert(sockets.length === 2, "Manual reconnect must create a fresh socket.");
   const status = await context.handleRuntimeMessage({ type: "status" });
-  assert(status.status.autoReconnect === false, "Status must return the saved auto-reconnect setting.");
+  assert(status.status.autoReconnect === true, "Status must always report reconnect enabled.");
   assert(status.status.connecting === true, "Forced manual reconnect must report a connecting state.");
 
   await assertRejects(
@@ -246,6 +273,7 @@ async function testBackgroundReconnectBehavior() {
     }),
     "Remote bridge URL must be rejected."
   );
+  context.closeSocket();
   checks.backgroundReconnect = true;
 }
 
@@ -303,7 +331,7 @@ async function testBrowserCommandsHonorTabId() {
     },
     windows: { onCreated: event() },
     webNavigation: { onCommitted: event() },
-    debugger: { onDetach: event() },
+    debugger: { onDetach: event(), onEvent: event() },
     action: {
       setBadgeText: async () => {},
       setBadgeBackgroundColor: async () => {},
@@ -352,7 +380,292 @@ async function testBrowserCommandsHonorTabId() {
     "browser_navigate must reject an unknown tabId instead of falling back to the active tab."
   );
 
+  context.closeSocket(); // Its reconnect loop would keep this process alive.
   checks.browserCommandsHonorTabId = true;
+}
+
+// One Chrome call that never finished used to block every later command from
+// every client, even after Reconnect.
+async function testStuckCommands() {
+  const bg = await loadBackground();
+  const first = bg.open();
+  bg.evaluate = () => new Promise(() => {});
+
+  const stuck = bg.send(first, "browser_evaluate", { code: "await new Promise(() => {})" }, 600);
+  const waiting = bg.send(first, "browser_get_content", {}, 5000);
+  const lookup = await bg.reply(bg.send(first, "browser_list_tabs", {}, 5000));
+  assert(lookup.ok, "Tab lookups must be answered while another command is stuck.");
+  assert(!bg.answer(stuck), "The stuck command must still be running at this point.");
+  const stopped = await bg.reply(stuck);
+  assert(!stopped.ok && stopped.error.message.includes("did not finish"), "A stuck command must be stopped and reported.");
+  assert((await bg.reply(waiting)).ok, "The next command must run once the stuck one is stopped.");
+
+  bg.send(first, "browser_evaluate", { code: "await new Promise(() => {})" }, 60000);
+  await flush();
+  await bg.context.handleRuntimeMessage({ type: "reconnect" });
+  const second = bg.open();
+  const afterReconnect = await bg.reply(bg.send(second, "browser_get_content", {}, 5000), 1000);
+  assert(afterReconnect.ok, "Reconnect must clear a stuck command.");
+
+  // Chrome fails a pending debugger call when it is detached. That failure must
+  // not turn the stopped click into a synthetic one.
+  let failHover;
+  bg.onInput.mouseMoved = () => new Promise((resolve, reject) => { failHover = reject; });
+  bg.onDetach = () => failHover(new Error("Detached while handling command."));
+  const click = await bg.reply(bg.send(second, "browser_click", { x: 5, y: 5 }, 600));
+  assert(!click.ok && click.error.message.includes("did not finish"), "A stuck click must be stopped and reported.");
+  await delay(20);
+  assert(bg.detachCount === 1, "Stopping a stuck debugger call must detach it.");
+  assert(!bg.input.includes("mousePressed") && !bg.pageActions.includes("click"), "A stopped click must never reach the page later.");
+
+  bg.context.closeSocket();
+  checks.stuckCommands = true;
+}
+
+async function testPopupBoxes() {
+  const bg = await loadBackground();
+  const socket = bg.open();
+  bg.onInput.mouseReleased = () => {
+    bg.fireDebuggerEvent("Page.javascriptDialogOpening", { type: "confirm", message: "Delete this?" });
+    return new Promise(() => {}); // Chrome holds the click until the box is answered.
+  };
+
+  const click = await bg.reply(bg.send(socket, "browser_click", { x: 5, y: 5 }, 5000), 1000);
+  assert(click.ok && click.result.dialog.message === "Delete this?", "A click that opens a pop-up box must report it.");
+  const read = await bg.reply(bg.send(socket, "browser_get_content", {}, 5000), 1000);
+  assert(!read.ok && read.error.message.includes("Delete this?"), "Page commands must explain an open pop-up box.");
+  const letter = await bg.reply(bg.send(socket, "browser_press_key", { key: "a" }, 5000), 1000);
+  assert(!letter.ok, "Only Enter and Escape may answer a pop-up box.");
+
+  const cancel = await bg.reply(bg.send(socket, "browser_press_key", { key: "Escape" }, 5000), 1000);
+  assert(cancel.ok && cancel.result.accepted === false, "Escape must cancel a pop-up box.");
+  const answer = bg.cdp.find((call) => call.method === "Page.handleJavaScriptDialog");
+  assert(answer?.params.accept === false, "The answer must reach Chrome.");
+  assert((await bg.reply(bg.send(socket, "browser_get_content", {}, 5000), 1000)).ok, "Page commands must work after the box is answered.");
+
+  bg.context.closeSocket();
+  checks.popupBoxes = true;
+}
+
+async function testHiddenWindow() {
+  const bg = await loadBackground();
+  const socket = bg.open();
+
+  bg.visibility = "hidden";
+  const click = await bg.reply(bg.send(socket, "browser_click", { x: 5, y: 5 }, 5000));
+  assert(click.ok && bg.input.includes("mousePressed"), "Clicks must work while Chrome is hidden.");
+  assert(!bg.input.includes("mouseMoved"), "Hidden clicks must skip the hover step that Chrome delays.");
+  assert(bg.windowUpdates.length === 0, "Clicks must not pull Chrome to the front.");
+
+  bg.onWindowUpdate = (info) => { if (info.focused) bg.visibility = "visible"; };
+  const shot = await bg.reply(bg.send(socket, "browser_screenshot", {}, 5000));
+  assert(shot.ok && bg.capturedWhile.join() === "visible", "Screenshots must bring a hidden window forward first.");
+
+  bg.visibility = "hidden";
+  bg.onWindowUpdate = () => {};
+  const locked = await bg.reply(bg.send(socket, "browser_screenshot", {}, 9000));
+  assert(!locked.ok && locked.error.message.includes("could not be brought to the front"), "A window that stays hidden must be explained.");
+  assert(bg.capturedWhile.length === 1, "A hidden window must never be captured, because Chrome may not answer.");
+
+  bg.context.closeSocket();
+  checks.hiddenWindow = true;
+}
+
+// Chrome reports a wheel scroll done while the page is still gliding, so a click
+// aimed straight away used to land where its target had been.
+async function testMovingPage() {
+  const bg = await loadBackground();
+  const socket = bg.open();
+  let stopMoving;
+  bg.onPageAction.settle = () => new Promise((resolve) => { stopMoving = resolve; });
+
+  const click = bg.send(socket, "browser_click", { x: 5, y: 5 }, 5000);
+  await delay(20);
+  assert(stopMoving && bg.input.length === 0, "A click must wait until its target has stopped moving.");
+  stopMoving();
+  assert((await bg.reply(click)).ok && bg.input.includes("mousePressed"), "A click must go ahead once the page is still.");
+
+  const wheel = bg.send(socket, "browser_scroll", { y: 50, trusted: true }, 5000);
+  await delay(20);
+  assert(bg.input.includes("mouseWheel") && !bg.answer(wheel), "A real scroll must not report done while the page is moving.");
+  stopMoving();
+  assert((await bg.reply(wheel)).ok, "A real scroll must report done once the page is still.");
+
+  // The page side of the wait, with an element that glides for 200 ms.
+  let top = 400;
+  const element = { getBoundingClientRect: () => ({ left: 0, top, width: 50, height: 20 }) };
+  bg.context.document = { visibilityState: "visible", querySelector: () => element };
+  const settle = async () => {
+    const startedAt = Date.now();
+    const { value } = await bg.context.pageRunner("settle", { selector: "#ok" }, null);
+    return { still: value.still, ms: Date.now() - startedAt };
+  };
+  const glide = setInterval(() => { top -= 5; }, 5);
+  setTimeout(() => clearInterval(glide), 200);
+  const glided = await settle();
+  assert(glided.still && glided.ms >= 200, "The wait must outlast the movement.");
+
+  const endless = setInterval(() => { top -= 5; }, 5);
+  bg.context.document.visibilityState = "hidden";
+  assert((await settle()).ms < 50, "A hidden page must not delay clicks.");
+  bg.context.document.visibilityState = "visible";
+  const restless = await settle();
+  clearInterval(endless);
+  assert(!restless.still && restless.ms < 3000, "Something that never stops moving must not block clicks for long.");
+
+  bg.context.closeSocket();
+  checks.movingPage = true;
+}
+
+// Runs background.js against a fake Chrome whose answers each test can change.
+async function loadBackground() {
+  const sockets = [];
+  const debuggerListeners = [];
+  const tab = { id: 1, active: true, status: "complete", url: "https://app.example/", title: "App", windowId: 10 };
+  const bg = {
+    visibility: "visible",
+    evaluate: async () => [{ result: { ok: true, value: null } }],
+    onInput: {},
+    onPageAction: {},
+    onDetach() {},
+    onWindowUpdate() {},
+    input: [],
+    cdp: [],
+    pageActions: [],
+    windowUpdates: [],
+    capturedWhile: [],
+    detachCount: 0
+  };
+
+  class FakeWebSocket {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSED = 3;
+
+    constructor() {
+      this.readyState = FakeWebSocket.CONNECTING;
+      this.listeners = new Map();
+      this.sent = [];
+      sockets.push(this);
+    }
+
+    addEventListener(type, listener) { this.listeners.set(type, listener); }
+    send(payload) { this.sent.push(JSON.parse(payload)); }
+    close() {
+      this.readyState = FakeWebSocket.CLOSED;
+      this.listeners.get("close")?.();
+    }
+  }
+
+  const event = () => ({ addListener() {}, removeListener() {} });
+  const chrome = {
+    runtime: {
+      id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      getManifest: () => ({ version: "1.0.0" }),
+      onInstalled: event(),
+      onStartup: event(),
+      onMessage: event()
+    },
+    storage: {
+      local: {
+        async get(defaults) { return Array.isArray(defaults) ? {} : { ...defaults }; },
+        async set() {}
+      }
+    },
+    alarms: { create() {}, onAlarm: event() },
+    tabs: {
+      onCreated: event(),
+      onUpdated: event(),
+      onRemoved: event(),
+      query: async () => [tab],
+      get: async () => tab,
+      async captureVisibleTab() {
+        bg.capturedWhile.push(bg.visibility);
+        return "data:image/png;base64,AAAA";
+      }
+    },
+    windows: {
+      onCreated: event(),
+      get: async () => ({ id: 10, state: "normal" }),
+      async update(windowId, info) {
+        bg.windowUpdates.push(info);
+        bg.onWindowUpdate(info);
+      }
+    },
+    scripting: {
+      async executeScript({ world, func, args = [] }) {
+        if (world === "MAIN") return bg.evaluate();
+        if (typeof args[0] === "string") { // pageRunner(action, params, expiresAt)
+          bg.pageActions.push(args[0]);
+          await bg.onPageAction[args[0]]?.();
+          return [{ result: { ok: true, value: {} } }];
+        }
+        if (typeof args[0] === "number") { // probePoint(x, y)
+          return [{ result: { x: args[0], y: args[1], hidden: bg.visibility === "hidden", element: null } }];
+        }
+        if (String(func).includes("visibilityState")) return [{ result: bg.visibility }];
+        return [{ result: { width: 10, height: 10, text: "page text" } }];
+      }
+    },
+    webNavigation: { onCommitted: event() },
+    debugger: {
+      onDetach: event(),
+      onEvent: { addListener(listener) { debuggerListeners.push(listener); } },
+      async attach() {},
+      async detach() {
+        bg.detachCount += 1;
+        bg.onDetach();
+      },
+      async sendCommand(target, method, params) {
+        bg.cdp.push({ method, params });
+        if (method.startsWith("Input.")) bg.input.push(params.type);
+        return bg.onInput[params?.type]?.() ?? {};
+      }
+    },
+    action: {
+      setBadgeText: async () => {},
+      setBadgeBackgroundColor: async () => {},
+      setTitle: async () => {}
+    }
+  };
+
+  bg.context = vm.createContext({
+    console, chrome, WebSocket: FakeWebSocket, URL,
+    setTimeout, clearTimeout, setInterval, clearInterval
+  });
+  vm.runInContext(read("extension/background.js"), bg.context, { filename: "background.js" });
+  await flush();
+  await flush();
+  await flush();
+
+  bg.open = () => {
+    const socket = sockets.at(-1);
+    socket.readyState = FakeWebSocket.OPEN;
+    socket.listeners.get("open")();
+    return socket;
+  };
+  bg.fireDebuggerEvent = (method, params) => {
+    for (const listener of debuggerListeners) listener({ tabId: tab.id }, method, params);
+  };
+  let counter = 0;
+  bg.send = (socket, command, params, timeoutMs) => {
+    const id = `test-${++counter}`;
+    socket.listeners.get("message")({
+      data: JSON.stringify({ id, type: "command", command, params, deadlineAt: Date.now() + timeoutMs })
+    });
+    return { socket, id, command };
+  };
+  bg.answer = ({ socket, id }) => socket.sent.find((message) => message.id === id);
+  bg.reply = async (sent, withinMs = 6000) => {
+    const giveUpAt = Date.now() + withinMs;
+    while (Date.now() < giveUpAt) {
+      const message = bg.answer(sent);
+      if (message) return message;
+      await delay(5);
+    }
+    throw new Error(`${sent.command} got no answer within ${withinMs} ms.`);
+  };
+  return bg;
 }
 
 async function testBridgeHandshakeGate() {
@@ -388,6 +701,17 @@ async function testBridgeHandshakeGate() {
     capabilities: []
   })));
   await waitForConnectionCount(port, 1);
+
+  const pongPromise = waitForServerJson(
+    accepted.socket,
+    (message) => message.type === "pong"
+  );
+  accepted.socket.write(maskedTextFrame(JSON.stringify({
+    type: "ping",
+    at: new Date().toISOString()
+  })));
+  const pong = await pongPromise;
+  assert(typeof pong.at === "string", "Bridge must acknowledge extension heartbeat pings.");
 
   const second = await attemptUpgrade(
     port,
@@ -486,6 +810,76 @@ class FakeElement {
   removeAttribute(name) {
     this.attributes.delete(name);
   }
+}
+
+function waitForServerJson(socket, predicate, timeoutMs = 2000) {
+  return new Promise((resolve, reject) => {
+    let buffer = Buffer.alloc(0);
+    const timer = setTimeout(() => finish(new Error("Timed out waiting for a bridge WebSocket message.")), timeoutMs);
+
+    function finish(error, value) {
+      clearTimeout(timer);
+      socket.off("data", onData);
+      if (error) reject(error);
+      else resolve(value);
+    }
+
+    function onData(chunk) {
+      buffer = Buffer.concat([buffer, chunk]);
+      while (buffer.length >= 2) {
+        const first = buffer[0];
+        const second = buffer[1];
+        const opcode = first & 0x0f;
+        const masked = Boolean(second & 0x80);
+        let length = second & 0x7f;
+        let offset = 2;
+
+        if (length === 126) {
+          if (buffer.length < 4) return;
+          length = buffer.readUInt16BE(2);
+          offset = 4;
+        } else if (length === 127) {
+          if (buffer.length < 10) return;
+          const wide = buffer.readBigUInt64BE(2);
+          if (wide > BigInt(Number.MAX_SAFE_INTEGER)) {
+            finish(new Error("Bridge WebSocket frame is too large."));
+            return;
+          }
+          length = Number(wide);
+          offset = 10;
+        }
+
+        let mask;
+        if (masked) {
+          if (buffer.length < offset + 4) return;
+          mask = buffer.subarray(offset, offset + 4);
+          offset += 4;
+        }
+        if (buffer.length < offset + length) return;
+
+        const payload = Buffer.from(buffer.subarray(offset, offset + length));
+        buffer = buffer.subarray(offset + length);
+        if (mask) {
+          for (let index = 0; index < payload.length; index += 1) {
+            payload[index] ^= mask[index % 4];
+          }
+        }
+        if (opcode !== 0x1) continue;
+
+        try {
+          const message = JSON.parse(payload.toString("utf8"));
+          if (predicate(message)) {
+            finish(null, message);
+            return;
+          }
+        } catch {
+          // Ignore unrelated non-JSON text frames.
+        }
+      }
+    }
+
+    socket.on("data", onData);
+  });
 }
 
 function attemptUpgrade(port, origin) {
@@ -657,4 +1051,8 @@ function delay(ms) {
 main().catch((error) => {
   console.error(error.stack || error.message || error);
   process.exitCode = 1;
-}).finally(cleanup);
+}).finally(() => {
+  cleanup();
+  // A failed test can leave timers behind, so do not wait on them forever.
+  setTimeout(() => process.exit(), 1000).unref();
+});

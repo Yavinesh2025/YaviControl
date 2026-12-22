@@ -1,111 +1,59 @@
-# YaviControl
+# Chrome MCP Server for Claude Code and Codex: YaviControl
 
-**Let Claude Code and Codex drive the Chrome you're already signed into.**
+YaviControl is an **MCP server and Chrome extension** that lets Claude Code, Codex and other AI agents use
+**the Chrome you are already signed in to**. Your agent works in your real tabs, with your logins, instead of
+starting in an empty browser.
 
-Most browser-automation tooling for AI agents launches its own clean browser —
-no cookies, no sessions, no logins. That's the right default for CI, and the
-wrong one when you want an agent to read your Gmail, post from your LinkedIn,
-pull a report out of a dashboard behind SSO, or check something on a site you
-authenticated into six months ago.
+[Install](#install) · [Example prompts](#example-prompts) · [Tools](#tools) · [How it compares](#how-it-compares) · [Security](#security) · [Troubleshooting](#troubleshooting)
 
-YaviControl is a Manifest V3 extension plus a small local bridge. Load the
-extension into your everyday Chrome profile and your agent works the browser
-you already use — logged in, extensions and all. Load it into the managed
-profile instead when you want isolation. Same tool, your choice.
+![YaviControl adds and submits a RM 48 taxi expense in a tab that was already open and signed in](docs/media/yavicontrol-demo.gif)
 
-```
-Claude Code ─stdio(MCP)─▶ mcp/server.js ─HTTP─┐
-                           ├─▶ bridge/server.js ─WS─▶ YaviControl extension ─▶ Chrome
-Codex / CLI ─HTTP POST────── tools/yavi.js ───┘   (hub: HTTP + WS, dependency-free)
-```
+*A scripted run of real YaviControl commands on a local demo page.*
 
-Everything is loopback-only and dependency-free apart from the MCP SDK.
+- **Uses your logins.** Your agent can read a dashboard behind single sign-on, sort your inbox, or fill in a form
+  on a site you signed in to months ago.
+- **Runs on your computer.** The bridge only listens on `127.0.0.1`. YaviControl has no cloud service, account or
+  tracking.
+- **Works in the background.** Clicks and typing work while Chrome is minimised. A page that hangs is stopped after
+  a time limit, so it cannot block your agent.
+- **One browser for all your agents.** Claude Code, Codex and your own scripts can share the same Chrome.
 
-## Why not Playwright MCP or Chrome DevTools MCP?
+## Install
 
-Use those when you want a disposable, reproducible browser — they're excellent
-at it, and they're maintained by Microsoft and Google respectively.
+You need [Google Chrome](https://www.google.com/chrome/) 116 or newer and [Node.js](https://nodejs.org/) 18 or newer.
+YaviControl is tested on Windows 11. The code also covers macOS and Linux, but that is untested so far, and reports
+are welcome.
 
-Reach for YaviControl when the session *is* the point:
-
-| | Playwright MCP / Chrome DevTools MCP | YaviControl |
-| --- | --- | --- |
-| Browser used | Spawns its own instance by default | Whichever profile you load the extension into |
-| Your logins | Absent — fresh profile | Present, if you use your everyday profile |
-| Setup | `npx`, nothing to install in Chrome | Load an unpacked extension once |
-| Raw CDP | Partial | Full `debugger.*` passthrough |
-| Trusted input | Varies | CDP clicks/keys that work on reCAPTCHA, Stripe, Turnstile |
-| Best for | Tests, scraping public pages, CI | Anything behind a login you already have |
-
-They are not mutually exclusive — plenty of people run both and pick per task.
-
-## Requirements
-
-- Google Chrome 116 or newer
-- Node.js 18 or newer
-
-## Quick start
+### 1. Download YaviControl
 
 ```bash
 git clone https://github.com/Yavinesh2025/YaviControl.git
 cd YaviControl
-npm --prefix mcp install
+npm install
 ```
 
-Then pick how you want the extension to run.
+### 2. Connect your agent
 
-### Option A — your everyday Chrome (keeps your logins)
+Run the command for your agent in the YaviControl folder. It works in PowerShell, Bash and Zsh.
 
-1. Open `chrome://extensions`
-2. Enable **Developer mode**
-3. **Load unpacked** → select the `extension/` folder
-4. Start the bridge: `npm start` (or double-click `start-bridge.cmd`)
-
-The toolbar badge shows **ON** in green once connected. This is the mode that
-gives an agent access to your signed-in sessions — see
-[Security notes](#security-notes) before you use it, because it means exactly
-what it sounds like.
-
-### Option B — managed profile (isolated, no logins)
+**Claude Code**
 
 ```bash
-node tools/launch-chrome.js
+claude mcp add --scope user yavicontrol -- node "$PWD/mcp/server.js"
 ```
 
-One command: starts the bridge, opens Chrome with a dedicated profile at
-`%LOCALAPPDATA%\YaviControl\ChromeProfile`, loads the extension over CDP
-(`Extensions.loadUnpacked`, which still works on Chrome 137+ after branded
-Chrome dropped `--load-extension`), and verifies the handshake.
-
-It also passes `--silent-debugger-extension-api`, `--no-default-browser-check`,
-and `--hide-crash-restore-bubble`, so the debugger infobar never shifts page
-geometry — which keeps trusted click coordinates accurate — and startup bubbles
-never cover the page.
-
-Windows shortcut: double-click `start-yavichrome.cmd`, or `npm run chrome`.
-
-### Confirm it works
+**Codex**
 
 ```bash
-node tools/yavi.js doctor
+codex mcp add yavicontrol -- node "$PWD/mcp/server.js"
 ```
 
-`[READY] Browser control is available.` means the bridge and the extension are
-both connected.
-
-## Use it from Claude Code (MCP)
-
-```bash
-claude mcp add --transport stdio yavicontrol -- node "$PWD/mcp/server.js"
-```
-
-Or add it to `~/.claude.json` with an absolute path:
+**Claude Desktop, Cursor and other MCP clients**
 
 ```json
 {
   "mcpServers": {
     "yavicontrol": {
-      "type": "stdio",
       "command": "node",
       "args": ["C:/path/to/YaviControl/mcp/server.js"]
     }
@@ -113,45 +61,161 @@ Or add it to `~/.claude.json` with an absolute path:
 }
 ```
 
-Restart Claude Code, run `/mcp` to confirm `yavicontrol` is connected, then ask
-for something like *"Go to news.ycombinator.com and list the top 5 story
-titles."*
+### 3. Choose which Chrome it uses
 
-The MCP server starts the hub automatically. If no extension is connected it
-will also launch the managed profile for you — set `YAVICONTROL_AUTOLAUNCH=0` to
-disable that, which you want if you're using Option A.
+**Your everyday Chrome, with your logins.** Read [Security](#security) first, because an agent in this Chrome can act
+as you on every site you are signed in to.
 
-**Tools:** `browser_navigate`, `browser_screenshot`, `browser_get_content`,
-`browser_click`, `browser_type`, `browser_press_key`, `browser_evaluate`,
-`browser_wait_for`, `browser_scroll`, `browser_list_tabs`, `browser_switch_tab`,
-`browser_back`, `browser_forward`.
+1. Open `chrome://extensions` and turn on **Developer mode**.
+2. Choose **Load unpacked** and select the `extension` folder inside YaviControl.
 
-## Use it from Codex or the terminal (HTTP + CLI)
+The toolbar icon shows a green **ON** badge when it is connected.
 
-Start the hub if nothing else has:
+**A separate Chrome profile.** There is nothing to set up. If no extension is connected when your agent needs a
+browser, YaviControl opens Chrome with its own profile. It starts with no logins, and sites you sign in to there stay
+signed in.
+
+### 4. Try it
+
+Restart your agent and ask:
+
+> List my open Chrome tabs.
+
+If that does not work, this command shows which part is not connected:
 
 ```bash
-node bridge/server.js     # or: npm start
+node tools/yavi.js doctor
 ```
 
-Change the port with `YAVICONTROL_PORT=32200` (then save the matching URL in the
-extension popup).
+## Example prompts
+
+> In my open Gmail tab, find the unread emails that need a reply today and draft the replies. Do not send anything.
+
+> Open my analytics dashboard, compare this week with last week, and tell me what changed most.
+
+> Fill in the supplier form in this tab with the details below, then stop before Submit so I can check it.
+
+> Go through my open tabs and tell me which ones I can close.
+
+## Tools
+
+| Tool | What it does |
+| --- | --- |
+| `browser_list_tabs`, `browser_switch_tab` | See every open tab and switch to one |
+| `browser_navigate`, `browser_back`, `browser_forward` | Open a page and move through its history |
+| `browser_get_content` | Read a page's title, address and visible text, or its HTML |
+| `browser_screenshot` | Capture the page. One image pixel is one click position, so display scaling does not throw clicks off |
+| `browser_click` | Click with real mouse input, by CSS selector or position |
+| `browser_type`, `browser_press_key` | Type into fields and rich text editors, and press keys |
+| `browser_scroll`, `browser_wait_for` | Scroll the page or a panel, and wait for something to appear |
+| `browser_evaluate` | Run JavaScript in the page and return the result |
+
+Tools use the active tab unless your agent passes a `tabId`. Selectors also find elements inside shadow DOM.
+
+## How it compares
+
+Several tools can connect an AI agent to a signed-in Chrome. They differ in what they open by default and what you
+need to set up. Checked on 23 December 2026.
+
+| Tool | Opens by default | To use your signed-in Chrome | Licence |
+| --- | --- | --- | --- |
+| **YaviControl** | Your Chrome if the extension is loaded, otherwise its own saved profile | Load the extension once | MIT |
+| [Playwright MCP](https://github.com/microsoft/playwright-mcp#user-profile) | Its own saved profile | Install its extension and start it with `--extension` | Apache-2.0 |
+| [Chrome DevTools MCP](https://github.com/ChromeDevTools/chrome-devtools-mcp/blob/main/docs/configuration.md) | A new Chrome with a dedicated profile | Start it with `--autoConnect` on Chrome 144 or newer | BSD-3-Clause |
+| [Browser MCP](https://github.com/BrowserMCP/mcp) | Your Chrome | Install its extension | Apache-2.0 |
+| [mcp-chrome](https://github.com/hangwin/mcp-chrome) | Your Chrome | Load its extension | MIT |
+| [Claude in Chrome](https://code.claude.com/docs/en/chrome) | Your Chrome | Install its extension, with a paid Claude plan | Anthropic's terms |
+
+Choose Playwright MCP or Chrome DevTools MCP for automated tests, performance traces and a clean browser that behaves
+the same every time. Choose YaviControl if you want Claude Code, Codex and your own scripts to share the Chrome you
+already use.
+
+## Security
+
+YaviControl gives an AI agent real control of a browser. Decide where you want that before you connect it.
+
+- **In your everyday Chrome, the agent can act as you** on every site you are signed in to. It can read your mail,
+  send messages and spend money. Use the separate profile if you do not want that, and ask the agent to stop before it
+  sends, buys or deletes anything.
+- **What the agent reads goes to its AI provider.** YaviControl sends nothing anywhere itself, but page text and
+  screenshots become part of your conversation with the agent.
+- **Web pages can try to mislead the agent.** Text on a page may be written as instructions for it. Keep your agent's
+  approval prompts on when it visits sites you do not trust.
+- **Any program on your computer can use the bridge.** The bridge refuses other computers, only accepts JSON requests,
+  rejects requests sent by web pages, and only lets Chrome extensions connect as a browser. It does not check which
+  local program is calling, so only run software you trust.
+- **The extension asks for broad permissions on purpose,** including all sites, cookies, history, downloads and the
+  debugger. `browser_evaluate`, `scripting.execute` and `debugger.eval` run JavaScript in the page.
+- **Chrome shows a "started debugging this browser" bar** while YaviControl is in use. That is expected.
+- **It is not in the Chrome Web Store,** because the store does not allow extensions to run code that comes from
+  outside. That is why you load it unpacked.
+
+## Settings
+
+Set these as environment variables for the MCP server.
+
+| Setting | What it does |
+| --- | --- |
+| `YAVICONTROL_AUTOLAUNCH=0` | Never open the separate Chrome profile. Use this if you only want your everyday Chrome |
+| `YAVICONTROL_SESSION_ID` | Choose one Chrome when several are connected. `node tools/yavi.js doctor` lists them |
+| `YAVICONTROL_PORT` | Use a port other than 32177 with your everyday Chrome. Save the same port in the extension's popup |
+| `CHROME_PATH` | Where Chrome is, if YaviControl cannot find it |
+
+In Claude Code, add a setting like this:
 
 ```bash
-node tools/yavi.js health
-node tools/yavi.js commands
+claude mcp add --env YAVICONTROL_AUTOLAUNCH=0 --scope user yavicontrol -- node "$PWD/mcp/server.js"
+```
+
+## How it works
+
+```text
+Claude Code, Codex ──MCP (stdio)──▶ mcp/server.js ──HTTP──┐
+                                                          ├──▶ bridge/server.js ──WebSocket──▶ extension ──▶ your tabs
+Command line, your scripts ──HTTP─────────────────────────┘
+```
+
+- **Real input.** Clicks, key presses and wheel scrolls go through the Chrome DevTools Protocol, so pages treat them
+  like your own mouse and keyboard. They work where scripted clicks are ignored, such as embedded payment fields.
+- **Clicks that land.** A click waits until its target has stopped moving, so it does not miss on a page that is still
+  scrolling.
+- **Hidden windows.** Chrome stops drawing a window that is minimised or fully covered. Clicks and typing still work
+  there. `browser_screenshot`, and `browser_scroll` with `trusted: true`, need a drawn page, so they bring Chrome to
+  the front.
+- **Time limits.** Commands run one at a time. Quick actions such as clicks and screenshots are stopped after
+  20 seconds, and everything else just under the caller's own timeout (45 seconds by default). The next command then
+  runs.
+- **Pop-up boxes.** When a click opens an alert, confirm or prompt box, the reply says so. Answer it with
+  `browser_press_key`: Enter accepts, Escape cancels.
+- **Reconnects by itself.** The extension reconnects when Chrome starts, the computer wakes up or the bridge restarts.
+  **Reconnect** in its popup does the same and drops a stuck command.
+
+## Use it from the terminal or your own scripts
+
+Your agent starts the bridge for you. Without an agent, run `npm start` in the YaviControl folder and leave it open.
+Then use the command line tool:
+
+```bash
+node tools/yavi.js doctor
 node tools/yavi.js open https://example.com
-node tools/yavi.js command tabs.query '{"active":true,"currentWindow":true}'
 node tools/yavi.js command browser_click '{"selector":"#submit"}'
-node tools/yavi.js command browser_type '{"selector":"[contenteditable]","text":"hello"}'
+node tools/yavi.js command tabs.query '{"active":true,"currentWindow":true}'
 node tools/yavi.js eval active "document.title"
 node tools/yavi.js cdp 123 Runtime.evaluate '{"expression":"location.href","returnByValue":true}'
 node tools/yavi.js screenshot active screenshot.png
 ```
 
+`node tools/yavi.js commands` prints every command. Besides the `browser_*` tools there are lower-level ones:
+
+- `tabs.*` and `windows.*` for navigation and window control
+- `scripting.execute`, `input.click` and `input.type`
+- `debugger.*` for the raw Chrome DevTools Protocol
+- `cookies.getAll`, `history.search`, `downloads.download` and `storage.*`
+- `chrome.call` for any other Chrome extension API, by path
+
 ### HTTP API
 
-`POST /command`:
+Send `POST http://127.0.0.1:32177/command` with `Content-Type: application/json`:
 
 ```json
 { "command": "tabs.query", "params": { "active": true, "currentWindow": true } }
@@ -161,115 +225,52 @@ node tools/yavi.js screenshot active screenshot.png
 { "id": "cmd-...", "type": "response", "ok": true, "result": [] }
 ```
 
-If more than one Chrome profile is connected, `GET /health` lists each
-`extension.sessions[].sessionId`. Pass that `sessionId` in the command body, or
-set `YAVICONTROL_SESSION_ID`, so commands can't silently hit the wrong profile.
+If more than one Chrome is connected, `GET /health` lists each `extension.sessions[].sessionId`. Pass that `sessionId`
+in the request so a command cannot reach the wrong one.
 
-Both front-ends converge on the same hub, so Claude Code and Codex can share one
-running browser.
+### Open the separate profile yourself
 
-## Control surface
-
-**High-level `browser_*` tools** — shadow-DOM-piercing selectors, wait and
-scroll helpers, plus:
-
-- `browser_click` is **trusted by default** (mode `"auto"`): a real CDP click
-  that works on reCAPTCHA, Stripe, and Turnstile, with a synthetic fallback.
-  `x`/`y` are CSS pixels, matching screenshot pixels 1:1.
-- `browser_press_key` sends trusted CDP key presses (Enter, Tab, arrows, …).
-- `browser_type` handles regular inputs **and** contenteditable rich editors
-  (Gmail, Notion, Docs-style).
-- `browser_screenshot` auto-scales the PNG so 1 image pixel = 1 CSS pixel,
-  fixing the Windows DPI/zoom "clicked in the wrong place" problem.
-
-**Low-level Chrome + CDP:**
-
-- `tabs.*` / `windows.*` — navigation and window control
-- `scripting.execute` — injected script functions
-- `debugger.*` — raw Chrome DevTools Protocol
-- `input.click` / `input.type` — via the debugger protocol
-- `cookies.getAll`, `history.search`, `downloads.download`, `storage.*`
-- `chrome.call` — call any available Chrome extension API by path
-
-`node tools/yavi.js commands` prints the live list.
-
-## Extension popup
-
-The toolbar action shows live bridge state, a manual **Reconnect**, and the
-WebSocket URL. The URL is deliberately restricted to `ws://127.0.0.1:<port>/ws`
-or `ws://localhost:<port>/ws`.
-
-## Extension ID
-
-Pinned to:
-
-```
-kjgcjhjkedeiliffkaajbmbaenifdcna
+```bash
+node tools/launch-chrome.js
 ```
 
-Chrome normally derives an unpacked extension's ID from its install path, so it
-would otherwise differ per machine and change whenever the folder moves. The
-`key` field in `extension/manifest.json` holds the public half of an RSA
-keypair, and Chrome derives the ID from that instead. `node tools/validate.js`
-re-derives it and fails if the two ever drift apart.
-
-The private key is not in this repository. It's needed only to sign a `.crx` —
-the pinned ID survives without it:
-
-```powershell
-chrome.exe --pack-extension=extension --pack-extension-key=yavicontrol-key.pem
-```
+On Windows you can double-click `start-yavichrome.cmd` instead. The profile is kept in
+`%LOCALAPPDATA%\YaviControl\ChromeProfile`, or `~/.yavicontrol/ChromeProfile` on other systems.
 
 ## Troubleshooting
 
 Start with `node tools/yavi.js doctor`.
 
-| Symptom | Recovery |
+| Problem | What to do |
 | --- | --- |
-| Bridge is not reachable | Run `node bridge/server.js`, or `node tools/launch-chrome.js` for the full stack. |
-| Bridge running, Chrome not connected | Confirm the unpacked extension is enabled, or open the managed profile with `node tools/launch-chrome.js`. |
-| Popup says auto reconnect is paused | Choose **Reconnect**, or re-enable **Auto reconnect** and save. |
-| More than one Chrome session connected | Run `doctor`, then set `YAVICONTROL_SESSION_ID` to the session you want. |
-| Port already in use | Reuse the running bridge, or set `YAVICONTROL_PORT` and save the same port in the popup. |
-| Extension updated while popup was open | Close and reopen the popup so it binds to the new service worker. |
-| A Chrome internal page won't respond | Navigate to a normal `http://`/`https://` page — Chrome blocks extensions on internal and Web Store pages. |
+| The bridge is not reachable | Restart your agent, or run `npm start`. |
+| The bridge runs but Chrome is not connected | Check that the extension is turned on in `chrome://extensions`, then choose **Reconnect** in its popup. |
+| The extension keeps reconnecting | Restart the bridge so that it runs the same version as the extension. |
+| More than one Chrome is connected | Run `doctor`, then set `YAVICONTROL_SESSION_ID` to the one you want. |
+| The port is already in use | Use the bridge that is running, or set `YAVICONTROL_PORT` and save the same port in the popup. |
+| "did not finish within N seconds" | The page was busy or showing a pop-up box. Look at the tab, then try again. |
+| "could not be brought to the front" | Unlock the screen or show the Chrome window, then try again. |
+| `browser_evaluate` is blocked on a site | The site's security policy blocks it. Use `debugger.eval` there. |
+| A `chrome://` page does not respond | Chrome blocks extensions on its own pages and in the Web Store. Go to a normal page first. |
+| The popup stops responding after an update | Close it and open it again. |
 
-## Validate
+If a problem stays, [open an issue](https://github.com/Yavinesh2025/YaviControl/issues/new) with your operating system,
+Chrome version and agent. Leave out private addresses and page content.
+
+## Development
 
 ```bash
-node tools/validate.js   # static checks: manifest, icons, pinned ID, command coverage
-node tools/smoke.js      # isolated bridge + request-protection checks
-node tools/test.js       # popup / reconnect / bridge regression tests
-node tools/launch-chrome.js --temp-profile --exit-after-verify   # full handshake
+npm install
+npm run check          # static checks, regression tests and an isolated bridge test
+npm run test:package   # builds the npm package, installs it and starts it
+node tools/launch-chrome.js --temp-profile --exit-after-verify   # full test in a temporary Chrome profile
 ```
 
-## Security notes
-
-This is authorised local browser automation for a single operator. It requests
-broad Chrome permissions and exposes raw CDP on purpose. Read this section
-before using Option A.
-
-- **Running in your everyday profile means an agent can act as you** on every
-  site you're signed into — read mail, send messages, move money. That is the
-  feature, and it is also the risk. Use the managed profile if you aren't
-  comfortable with that.
-- **Any local process that can reach the bridge can drive your browser.** The
-  bridge refuses non-loopback hosts, requires `Content-Type: application/json`,
-  and rejects browser `Origin` headers, so a drive-by web page can't send
-  commands. WebSocket clients must present a `chrome-extension://<id>` origin.
-  But there is no per-caller authentication — run only software you trust.
-- **`browser_evaluate`, `scripting.execute`, and `debugger.eval` run arbitrary
-  JavaScript in the page by design.** `browser_evaluate` runs in the page's MAIN
-  world and can be blocked by a strict page CSP; use `debugger.eval` there. Only
-  send code you trust.
-- **Chrome shows a "debugging this browser" banner** while a debugger-based
-  command is attached. Expected. The managed profile suppresses it with
-  `--silent-debugger-extension-api` so it can't shift page geometry; a manually
-  loaded extension will still show it.
-- **Not distributable via the Chrome Web Store.** Runtime evaluation of
-  externally supplied code violates the store's Remote Code policy. Install by
-  loading the extension unpacked.
+The extension ID is always `kjgcjhjkedeiliffkaajbmbaenifdcna`. Chrome derives it from the public key in
+`extension/manifest.json`, so it stays the same on every computer and in every folder, and `npm run validate` checks
+that the two still match. The private key is only needed to sign a `.crx` file and is not in this repository.
 
 ## Licence
 
-MIT — see [LICENSE](LICENSE).
+YaviControl is available under the [MIT Licence](LICENSE). It is an independent project and is not affiliated with
+Anthropic, OpenAI or Google.

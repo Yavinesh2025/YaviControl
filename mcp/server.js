@@ -14,6 +14,7 @@ import {
   ListToolsRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
 import http from "node:http";
+import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -36,11 +37,12 @@ const IS_SEA = (() => {
   }
 })();
 
-// Args and cwd for re-launching ourselves. ROOT is meaningless in a SEA build,
-// so let the child inherit the current working directory there.
+// Args and cwd for re-launching ourselves. The children outlive this process,
+// and Windows locks the folder a program runs in. Running them from our own
+// folder would stop npm from updating or removing it.
 const BRIDGE_SPAWN_ARGS = IS_SEA ? ["bridge"] : [BRIDGE_ENTRY];
 const LAUNCHER_SPAWN_ARGS = IS_SEA ? ["launch-chrome"] : [LAUNCHER_ENTRY];
-const SPAWN_CWD = IS_SEA ? undefined : ROOT;
+const SPAWN_CWD = os.homedir();
 
 const PORT = Number(process.env.YAVICONTROL_PORT || 32177);
 const HOST = process.env.YAVICONTROL_HOST || "127.0.0.1";
@@ -420,7 +422,7 @@ const tools = [
 // --- MCP server wiring ---------------------------------------------------
 
 const server = new Server(
-  { name: "yavicontrol", version: "1.0.0" },
+  { name: "yavicontrol", version: "1.0.2" },
   { capabilities: { tools: {} } }
 );
 

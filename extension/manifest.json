@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "YaviControl",
-  "version": "1.0.0",
+  "version": "1.0.2",
   "description": "One local bridge and Chrome extension that lets Claude Code (MCP) and Codex (HTTP/CLI) control Chrome via extension APIs and the Chrome Debugger Protocol.",
   "minimum_chrome_version": "116",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAnIbBQ5FVtSPR7qBjihSwg8J6il0DursEgOCqutXQD0Yj1Vh0f0HOwJ1p9cR4n8XlC8Ik/VqmAiByvb2d/OcDaEUUz1Andc7sZDJ3FlLWnqXyPTrAZDSwWl8kd89pqe7gLzTbUmhdiOwRPPfxxjiWw3hedEk819skf44hR1UsvTNcchHG2BKh+sUDENkev4qNb6KhKogYIZIAbeIc3Itlc7fQec6OkcTbjgh4zyx/oRTpjdBeR0eWW8tagi63MOpEuZtxzYd5x0VlzXp1vgJjw6gXONPFHAEPiobiumLPZwCmIWtSDUpk3FEsEcZ7x9/LaWZzOzMkhUnJusiOLl27jwIDAQAB",

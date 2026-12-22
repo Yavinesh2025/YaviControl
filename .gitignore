@@ -29,6 +29,8 @@ desktop.ini
 *.pem
 
 # Local agent/session tooling
+.claude-backups/
+CLAUDE.md
 .remember/
 .agents/
 

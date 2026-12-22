@@ -15,6 +15,18 @@ const DEFAULT_SETTINGS = {
   bridgeUrl: "ws://127.0.0.1:32177/ws",
   autoReconnect: true
 };
+const KEEPALIVE_ALARM = "yavicontrol.keepalive";
+const KEEPALIVE_INTERVAL_MS = 20000;
+const CONNECT_TIMEOUT_MS = 8000;
+const BRIDGE_RESPONSE_TIMEOUT_MS = 35000;
+const MIN_RECONNECT_DELAY_MS = 1000;
+const MAX_RECONNECT_DELAY_MS = 10000;
+// Commands run one at a time, so a stuck Chrome call would block every later
+// one. Quick actions get a short limit. The rest run until just before the
+// bridge stops waiting, so the caller hears the reason instead of a timeout.
+const QUICK_COMMAND_LIMIT_MS = 20000;
+const DEFAULT_COMMAND_LIMIT_MS = 44000;
+const COMMAND_REPLY_MARGIN_MS = 1000;
 const INTERNAL_STORAGE_KEYS = new Set(Object.keys(DEFAULT_SETTINGS));
 
 // High-level tools consumed by Claude Code through the MCP server.
@@ -65,10 +77,32 @@ const RAW_COMMANDS = [
 
 const CAPABILITIES = ["meta.capabilities", ...BROWSER_TOOLS, ...RAW_COMMANDS];
 
+const QUICK_COMMANDS = new Set([
+  "browser_screenshot",
+  "browser_get_content",
+  "browser_click",
+  "browser_type",
+  "browser_scroll",
+  "browser_press_key",
+  "browser_switch_tab"
+]);
+
+// Read-only lookups that never touch a page, so they do not wait in line.
+const UNQUEUED_COMMANDS = new Set([
+  "meta.capabilities",
+  "browser_list_tabs",
+  "tabs.query",
+  "windows.getAll"
+]);
+
+const DIALOG_HELP = "Answer it with browser_press_key: Enter accepts, Escape cancels.";
+
 let socket = null;
 let reconnectTimer = null;
-let reconnectDelayMs = 1000;
+let reconnectDelayMs = MIN_RECONNECT_DELAY_MS;
 let keepAliveTimer = null;
+let connectTimeoutTimer = null;
+let awaitingPongSince = 0;
 let bridgeMessageQueue = Promise.resolve();
 let lastStatus = {
   connected: false,
@@ -76,46 +110,80 @@ let lastStatus = {
   bridgeUrl: DEFAULT_SETTINGS.bridgeUrl,
   lastConnectedAt: null,
   lastDisconnectedAt: null,
+  lastBridgeActivityAt: null,
   lastError: null
 };
 
 const attachedDebugTargets = new Set();
+const activeRuns = new Set();
+const openDialogs = new Map(); // tabId -> the alert, confirm or prompt box on it
 
 chrome.debugger.onDetach.addListener((source) => {
   attachedDebugTargets.delete(targetKey(source));
+  openDialogs.delete(source.tabId);
+});
+
+chrome.debugger.onEvent.addListener((source, method, params) => {
+  if (method === "Page.javascriptDialogOpening") {
+    const dialog = {
+      type: params.type,
+      message: String(params.message || "").slice(0, 500),
+      defaultPrompt: params.defaultPrompt || ""
+    };
+    openDialogs.set(source.tabId, dialog);
+    // The page is frozen until the box is answered, so stop waiting for it.
+    for (const run of activeRuns) {
+      if (run.tabId !== source.tabId) continue;
+      run.ended = true;
+      run.finish({ dialog, note: `${describeDialog(dialog)} ${DIALOG_HELP}` });
+    }
+  } else if (method === "Page.javascriptDialogClosed") {
+    openDialogs.delete(source.tabId);
+  }
 });
 
 // --- Lifecycle ----------------------------------------------------------
 
-chrome.runtime.onInstalled.addListener(async () => {
-  const existing = await chrome.storage.local.get(Object.keys(DEFAULT_SETTINGS));
-  const updates = {};
-  for (const [key, value] of Object.entries(DEFAULT_SETTINGS)) {
-    if (existing[key] === undefined) {
-      updates[key] = value;
-    }
-  }
-  if (Object.keys(updates).length > 0) {
-    await chrome.storage.local.set(updates);
-  }
-  chrome.alarms.create("yavicontrol.keepalive", { periodInMinutes: 0.5 });
-  connectToBridge();
+chrome.runtime.onInstalled.addListener(() => {
+  void initializeAlwaysOn();
 });
 
 chrome.runtime.onStartup.addListener(() => {
-  chrome.alarms.create("yavicontrol.keepalive", { periodInMinutes: 0.5 });
-  connectToBridge();
+  void initializeAlwaysOn();
 });
 
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === "yavicontrol.keepalive") {
-    if (socket?.readyState === WebSocket.OPEN) {
-      sendToBridge({ type: "ping", at: new Date().toISOString() });
-    } else {
-      connectToBridge();
-    }
+  if (alarm.name !== KEEPALIVE_ALARM) return;
+  if (socket?.readyState === WebSocket.OPEN) {
+    pulseBridgeKeepAlive();
+  } else {
+    void connectToBridge();
   }
 });
+
+async function initializeAlwaysOn() {
+  const existing = await chrome.storage.local.get(Object.keys(DEFAULT_SETTINGS));
+  const updates = {};
+  if (existing.bridgeUrl === undefined) updates.bridgeUrl = DEFAULT_SETTINGS.bridgeUrl;
+  // Always-on is a product invariant. Repair old profiles and any later attempt
+  // to persist the former opt-out state.
+  if (existing.autoReconnect !== true) updates.autoReconnect = true;
+  if (Object.keys(updates).length > 0) {
+    await chrome.storage.local.set(updates);
+  }
+  ensureKeepAliveAlarm();
+  await connectToBridge();
+}
+
+function ensureKeepAliveAlarm() {
+  // Chrome 120+ supports 30-second alarms. This durable alarm survives service
+  // worker suspension and recreates the fast reconnect path when Chrome wakes.
+  try {
+    chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 0.5 });
+  } catch {
+    // Tests and very early worker startup can expose only part of the API.
+  }
+}
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   handleRuntimeMessage(message)
@@ -126,24 +194,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
 // Any browser activity wakes the service worker; piggy-back on it to keep the
 // bridge connection warm. Each handler is a no-op when already connected.
-chrome.tabs.onCreated.addListener(() => connectToBridge());
-chrome.tabs.onUpdated.addListener(() => connectToBridge());
-chrome.windows.onCreated.addListener(() => connectToBridge());
-chrome.webNavigation.onCommitted.addListener(() => connectToBridge());
+chrome.tabs.onCreated.addListener(() => void connectToBridge());
+chrome.tabs.onUpdated.addListener(() => void connectToBridge());
+chrome.windows.onCreated.addListener(() => void connectToBridge());
+chrome.webNavigation.onCommitted.addListener(() => void connectToBridge());
 
-connectToBridge();
-
-// Alarms outlive service-worker restarts, but re-assert the keepalive in case
-// the profile lost it (e.g. after an alarm-storage wipe).
-try {
-  chrome.alarms.get("yavicontrol.keepalive", (alarm) => {
-    if (!alarm) {
-      chrome.alarms.create("yavicontrol.keepalive", { periodInMinutes: 0.5 });
-    }
-  });
-} catch {
-  // Callback form unavailable in some test harnesses; onInstalled/onStartup cover it.
-}
+// Top-level initialization runs every time Chrome revives this service worker.
+void initializeAlwaysOn();
 
 // --- Runtime messages (popup) -------------------------------------------
 
@@ -165,29 +222,23 @@ async function handleRuntimeMessage(message) {
     const previous = await getSettings();
     const next = {
       bridgeUrl: normalizeBridgeUrl(message.bridgeUrl),
-      autoReconnect: Boolean(message.autoReconnect)
+      autoReconnect: true
     };
     await chrome.storage.local.set(next);
 
     if (next.bridgeUrl !== previous.bridgeUrl) {
-      reconnectDelayMs = 1000;
+      reconnectDelayMs = MIN_RECONNECT_DELAY_MS;
       closeSocket();
       await connectToBridge({ force: true });
-    } else if (next.autoReconnect) {
-      await connectToBridge();
     } else {
-      clearTimeout(reconnectTimer);
-      reconnectTimer = null;
-      if (!lastStatus.connected) {
-        setActionState("paused");
-      }
+      await connectToBridge();
     }
 
     return { ok: true, settings: next };
   }
 
   if (message.type === "reconnect") {
-    reconnectDelayMs = 1000;
+    reconnectDelayMs = MIN_RECONNECT_DELAY_MS;
     closeSocket();
     await connectToBridge({ force: true });
     return { ok: true, status: { ...lastStatus } };
@@ -198,7 +249,7 @@ async function handleRuntimeMessage(message) {
 
 async function getSettings() {
   const settings = await chrome.storage.local.get(DEFAULT_SETTINGS);
-  return { ...DEFAULT_SETTINGS, ...settings };
+  return { ...DEFAULT_SETTINGS, ...settings, autoReconnect: true };
 }
 
 function normalizeBridgeUrl(raw) {
@@ -275,6 +326,7 @@ async function connectToBridge({ force = false } = {}) {
     connecting: true
   };
   setActionState("connecting");
+  dropUnfinishedCommands();
 
   let nextSocket;
   try {
@@ -283,20 +335,29 @@ async function connectToBridge({ force = false } = {}) {
   } catch (error) {
     updateDisconnectedStatus(error);
     setActionState("offline", lastStatus.lastError);
-    scheduleReconnect();
+    void scheduleReconnect();
     return;
   }
 
+  clearConnectTimeout();
+  connectTimeoutTimer = setTimeout(() => {
+    recycleSocket(nextSocket, new Error("Bridge connection timed out after " + CONNECT_TIMEOUT_MS + "ms."));
+  }, CONNECT_TIMEOUT_MS);
+
   nextSocket.addEventListener("open", () => {
     if (socket !== nextSocket) return;
+    clearConnectTimeout();
+    awaitingPongSince = 0;
+    const connectedAt = new Date().toISOString();
     lastStatus = {
       ...lastStatus,
       connected: true,
       connecting: false,
-      lastConnectedAt: new Date().toISOString(),
+      lastConnectedAt: connectedAt,
+      lastBridgeActivityAt: connectedAt,
       lastError: null
     };
-    reconnectDelayMs = 1000;
+    reconnectDelayMs = MIN_RECONNECT_DELAY_MS;
     setActionState("connected");
     sendToBridge({
       type: "hello",
@@ -310,39 +371,47 @@ async function connectToBridge({ force = false } = {}) {
 
   nextSocket.addEventListener("message", (event) => {
     if (socket !== nextSocket) return;
-    bridgeMessageQueue = bridgeMessageQueue
-      .then(() => {
-        if (socket !== nextSocket) return;
-        return handleBridgeMessage(event.data, nextSocket);
-      })
-      .catch((error) => {
-        sendToSocket(nextSocket, { type: "error", error: serializeError(error) });
-      });
+    markBridgeActivity();
+    receiveBridgeMessage(event.data, nextSocket);
   });
 
   nextSocket.addEventListener("error", () => {
     if (socket !== nextSocket) return;
-    updateDisconnectedStatus(new Error("WebSocket connection failed."));
-    setActionState("offline", lastStatus.lastError);
+    recycleSocket(nextSocket, new Error("WebSocket connection failed."));
   });
 
   nextSocket.addEventListener("close", () => {
     if (socket !== nextSocket) return;
     socket = null;
+    clearConnectTimeout();
     updateDisconnectedStatus();
     stopKeepAlive();
-    setActionState(settings.autoReconnect ? "offline" : "paused", lastStatus.lastError);
-    scheduleReconnect();
+    setActionState("offline", lastStatus.lastError);
+    void scheduleReconnect();
   });
 }
 
 function startKeepAlive() {
   stopKeepAlive();
-  keepAliveTimer = setInterval(() => {
-    if (socket?.readyState === WebSocket.OPEN) {
-      sendToBridge({ type: "ping", at: new Date().toISOString() });
-    }
-  }, 20000);
+  pulseBridgeKeepAlive();
+  keepAliveTimer = setInterval(pulseBridgeKeepAlive, KEEPALIVE_INTERVAL_MS);
+}
+
+function pulseBridgeKeepAlive() {
+  const activeSocket = socket;
+  if (activeSocket?.readyState !== WebSocket.OPEN) return;
+
+  const now = Date.now();
+  if (awaitingPongSince && now - awaitingPongSince > BRIDGE_RESPONSE_TIMEOUT_MS) {
+    recycleSocket(activeSocket, new Error("Bridge heartbeat timed out; reconnecting."));
+    return;
+  }
+
+  if (!awaitingPongSince) awaitingPongSince = now;
+  const sent = sendToSocket(activeSocket, { type: "ping", at: new Date(now).toISOString() });
+  if (!sent) {
+    recycleSocket(activeSocket, new Error("Bridge heartbeat could not be sent; reconnecting."));
+  }
 }
 
 function stopKeepAlive() {
@@ -350,11 +419,43 @@ function stopKeepAlive() {
     clearInterval(keepAliveTimer);
     keepAliveTimer = null;
   }
+  awaitingPongSince = 0;
+}
+
+function clearConnectTimeout() {
+  if (connectTimeoutTimer) {
+    clearTimeout(connectTimeoutTimer);
+    connectTimeoutTimer = null;
+  }
+}
+
+function markBridgeActivity() {
+  awaitingPongSince = 0;
+  lastStatus = {
+    ...lastStatus,
+    lastBridgeActivityAt: new Date().toISOString()
+  };
+}
+
+function recycleSocket(targetSocket, error) {
+  if (socket !== targetSocket) return;
+  socket = null;
+  clearConnectTimeout();
+  stopKeepAlive();
+  updateDisconnectedStatus(error);
+  setActionState("offline", lastStatus.lastError);
+  try {
+    targetSocket.close();
+  } catch {
+    // The reconnect scheduler below is the authoritative recovery path.
+  }
+  void scheduleReconnect();
 }
 
 function closeSocket() {
   clearTimeout(reconnectTimer);
   reconnectTimer = null;
+  clearConnectTimeout();
   stopKeepAlive();
   const previousSocket = socket;
   socket = null;
@@ -382,7 +483,7 @@ async function scheduleReconnect() {
     reconnectTimer = null;
     connectToBridge();
   }, reconnectDelayMs);
-  reconnectDelayMs = Math.min(reconnectDelayMs * 2, 10000);
+  reconnectDelayMs = Math.min(reconnectDelayMs * 2, MAX_RECONNECT_DELAY_MS);
 }
 
 function updateDisconnectedStatus(error) {
@@ -391,11 +492,13 @@ function updateDisconnectedStatus(error) {
     connected: false,
     connecting: false,
     lastDisconnectedAt: new Date().toISOString(),
-    lastError: error ? serializeError(error).message : lastStatus.lastError
+    lastError: error
+      ? serializeError(error).message
+      : (lastStatus.lastError || "Bridge connection closed; reconnecting.")
   };
 }
 
-async function handleBridgeMessage(raw, sourceSocket) {
+function receiveBridgeMessage(raw, sourceSocket) {
   let message;
   try {
     message = JSON.parse(raw);
@@ -407,6 +510,26 @@ async function handleBridgeMessage(raw, sourceSocket) {
         details: serializeError(error)
       }
     });
+    return;
+  }
+
+  const handle = async () => {
+    if (socket !== sourceSocket) return;
+    await handleBridgeMessage(message, sourceSocket);
+  };
+  const reportFailure = (error) => {
+    sendToSocket(sourceSocket, { type: "error", error: serializeError(error) });
+  };
+
+  if (message.type !== "command" || UNQUEUED_COMMANDS.has(message.command)) {
+    void handle().catch(reportFailure);
+  } else {
+    bridgeMessageQueue = bridgeMessageQueue.then(handle).catch(reportFailure);
+  }
+}
+
+async function handleBridgeMessage(message, sourceSocket) {
+  if (message.type === "pong") {
     return;
   }
 
@@ -431,14 +554,16 @@ async function handleBridgeMessage(raw, sourceSocket) {
     if (Number.isFinite(remainingMs) && remainingMs <= 0) {
       throw new Error("Command expired before the extension could start it.");
     }
+    const limitMs = commandLimitMs(message.command, remainingMs);
     const params = { ...(message.params || {}) };
-    if (message.command === "browser_wait_for" && Number.isFinite(remainingMs)) {
+    if (message.command === "browser_wait_for") {
+      // Let the page report "not found" itself, just before the hard limit.
       params.timeoutMs = Math.min(
         Number(params.timeoutMs) || 10000,
-        Math.max(1, remainingMs - 500)
+        Math.max(1, limitMs - 500)
       );
     }
-    const result = await executeCommand(message.command, params);
+    const result = await runWithLimit(message.command, params, limitMs);
     sendToSocket(sourceSocket, { id, type: "response", ok: true, result });
   } catch (error) {
     sendToSocket(sourceSocket, { id, type: "response", ok: false, error: serializeError(error) });
@@ -461,9 +586,74 @@ function sendToSocket(targetSocket, payload) {
   }
 }
 
+// --- Command limits -----------------------------------------------------
+
+function commandLimitMs(command, remainingMs) {
+  const untilBridgeGivesUp = Number.isFinite(remainingMs)
+    ? remainingMs - Math.min(COMMAND_REPLY_MARGIN_MS, remainingMs / 10)
+    : DEFAULT_COMMAND_LIMIT_MS;
+  return QUICK_COMMANDS.has(command)
+    ? Math.min(QUICK_COMMAND_LIMIT_MS, untilBridgeGivesUp)
+    : untilBridgeGivesUp;
+}
+
+// Run one command, but let it be ended from outside: by its time limit, by a
+// pop-up box on its page, or by a replaced bridge connection. Whatever Chrome
+// call it was waiting on is left behind so the next command can start.
+async function runWithLimit(command, params, limitMs) {
+  const run = {
+    tabId: typeof params.tabId === "number" ? params.tabId : null,
+    expiresAt: Date.now() + limitMs,
+    ended: false
+  };
+  const endedEarly = new Promise((resolve, reject) => {
+    run.finish = resolve;
+    run.fail = reject;
+  });
+  const timer = setTimeout(() => {
+    abandonRun(run, new Error(
+      `${command} did not finish within ${Math.max(1, Math.round(limitMs / 1000))} seconds, so it was stopped. ` +
+      "The page may be busy or showing a pop-up box. Check the page before trying again."
+    ));
+  }, limitMs);
+
+  activeRuns.add(run);
+  try {
+    return await Promise.race([executeCommand(command, params, run), endedEarly]);
+  } finally {
+    run.ended = true;
+    clearTimeout(timer);
+    activeRuns.delete(run);
+  }
+}
+
+function abandonRun(run, error) {
+  run.ended = true;
+  // Detaching is the only way to make Chrome drop a debugger call it is still
+  // holding. Otherwise later input on the same tab can queue up behind it.
+  const target = { tabId: run.tabId };
+  if (attachedDebugTargets.delete(targetKey(target))) {
+    chrome.debugger.detach(target).catch(() => {});
+  }
+  run.fail(error);
+}
+
+// A new connection starts with a clear line: nobody is left to hear the answers
+// to commands from the old one.
+function dropUnfinishedCommands() {
+  bridgeMessageQueue = Promise.resolve();
+  for (const run of activeRuns) {
+    abandonRun(run, new Error("The bridge connection was replaced."));
+  }
+}
+
+function describeDialog(dialog) {
+  return `The page is waiting on a pop-up box (${dialog.type}): "${dialog.message}".`;
+}
+
 // --- Command dispatch ---------------------------------------------------
 
-async function executeCommand(command, params) {
+async function executeCommand(command, params, run) {
   if (!command || typeof command !== "string") {
     throw new Error("Command must be a non-empty string.");
   }
@@ -474,19 +664,19 @@ async function executeCommand(command, params) {
       return { name: "YaviControl", capabilities: CAPABILITIES };
 
     // ---- High-level browser_* tools (Claude Code / MCP) -----------------
-    case "browser_navigate":    return navigate(params);
-    case "browser_screenshot":  return screenshot(params);
-    case "browser_get_content": return getContent(params);
-    case "browser_click":       return click(params);
-    case "browser_type":        return typeText(params);
-    case "browser_evaluate":    return evaluate(params);
-    case "browser_wait_for":    return runInPage("waitFor", params);
-    case "browser_scroll":      return scroll(params);
-    case "browser_press_key":   return pressKey(params);
+    case "browser_navigate":    return navigate(params, run);
+    case "browser_screenshot":  return screenshot(params, run);
+    case "browser_get_content": return getContent(params, run);
+    case "browser_click":       return click(params, run);
+    case "browser_type":        return typeText(params, run);
+    case "browser_evaluate":    return evaluate(params, run);
+    case "browser_wait_for":    return runInPage("waitFor", params, run);
+    case "browser_scroll":      return scroll(params, run);
+    case "browser_press_key":   return pressKey(params, run);
     case "browser_list_tabs":   return listTabs();
     case "browser_switch_tab":  return switchTab(params.tabId);
-    case "browser_back":        return goBack(params);
-    case "browser_forward":     return goForward(params);
+    case "browser_back":        return goBack(params, run);
+    case "browser_forward":     return goForward(params, run);
 
     // ---- Low-level Chrome / CDP surface (Codex / CLI) -------------------
     case "tabs.query":
@@ -599,6 +789,63 @@ async function resolveTab(params) {
   return chrome.tabs.get(requireNumber(tabId, "tabId"));
 }
 
+// Resolve the tab for a command that needs the page itself to respond, which it
+// cannot do while a pop-up box is open.
+async function resolvePageTab(params, run) {
+  const tab = await resolveTab(params);
+  if (run) run.tabId = tab.id;
+  const dialog = openDialogs.get(tab.id);
+  if (dialog) throw new Error(`${describeDialog(dialog)} ${DIALOG_HELP}`);
+  return tab;
+}
+
+async function pageVisibility(tabId) {
+  try {
+    const [{ result }] = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: () => document.visibilityState
+    });
+    return result;
+  } catch {
+    return "unknown"; // chrome:// pages and the Web Store refuse scripts.
+  }
+}
+
+// Chrome stops drawing a window that is minimized or fully covered. Screenshots
+// and real wheel events then wait for a frame that never comes, so those two
+// bring the window forward first. Clicks and keys work while it is hidden.
+async function bringTabIntoView(tab) {
+  const isHidden = async () => {
+    const visibility = await pageVisibility(tab.id);
+    if (visibility !== "unknown") return visibility === "hidden";
+    return (await chrome.windows.get(tab.windowId)).state === "minimized";
+  };
+  const isShownWithin = async (ms) => {
+    const giveUpAt = Date.now() + ms;
+    while (await isHidden()) {
+      if (Date.now() >= giveUpAt) return false;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    return true;
+  };
+
+  if (!(await isHidden())) return;
+  const { state } = await chrome.windows.get(tab.windowId);
+  await chrome.windows.update(tab.windowId, { focused: true });
+  if (await isShownWithin(1000)) return;
+
+  // Windows can refuse to raise a background app, but it does show one that is
+  // restored from minimized.
+  await chrome.windows.update(tab.windowId, { state: "minimized" });
+  await chrome.windows.update(tab.windowId, { state: state === "minimized" ? "normal" : state });
+  if (await isShownWithin(2000)) return;
+
+  throw new Error(
+    "Chrome is hidden and could not be brought to the front (the screen may be locked). " +
+    "Show the Chrome window, then try again."
+  );
+}
+
 function requireNumber(value, name) {
   if (typeof value !== "number" || !Number.isFinite(value)) {
     throw new Error(`${name} must be a number.`);
@@ -647,10 +894,10 @@ function waitForTabComplete(tabId, timeoutMs = 30000) {
 
 // --- High-level browser_* handlers --------------------------------------
 
-async function navigate(params) {
+async function navigate(params, run) {
   const url = params?.url;
   if (!url || typeof url !== "string") throw new Error("browser_navigate requires a url.");
-  const tab = await resolveTab(params);
+  const tab = await resolvePageTab(params, run);
   await chrome.tabs.update(tab.id, { url });
   await waitForTabComplete(tab.id);
   const updated = await chrome.tabs.get(tab.id);
@@ -661,8 +908,8 @@ async function navigate(params) {
 // device pixels (dpr × zoom on Windows display scaling), while every click and
 // scroll API takes CSS viewport pixels — without this rescale, coordinates read
 // off a screenshot land in the wrong place on any non-100% display.
-async function screenshot(params) {
-  const tab = await resolveTab(params);
+async function screenshot(params, run) {
+  const tab = await resolvePageTab(params, run);
   // captureVisibleTab can only capture what is on screen in that window — a
   // background tabId would silently return an image of a different tab.
   if (!tab.active) {
@@ -671,6 +918,7 @@ async function screenshot(params) {
       "Use browser_switch_tab first, or omit tabId to capture the active tab."
     );
   }
+  await bringTabIntoView(tab);
   let dataUrl;
   try {
     dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "png" });
@@ -763,9 +1011,9 @@ async function scaleImageToViewport(dataUrl, cssWidth, cssHeight) {
   }
 }
 
-async function getContent(params) {
+async function getContent(params, run) {
   const includeHtml = !!params?.includeHtml;
-  const tab = await resolveTab(params);
+  const tab = await resolvePageTab(params, run);
   const [{ result }] = await chrome.scripting.executeScript({
     target: { tabId: tab.id },
     func: (includeHtml) => {
@@ -784,15 +1032,18 @@ async function getContent(params) {
   return result;
 }
 
-async function evaluate(params) {
+async function evaluate(params, run) {
   const code = params?.code;
   if (!code || typeof code !== "string") throw new Error("browser_evaluate requires code.");
-  const tab = await resolveTab(params);
+  const tab = await resolvePageTab(params, run);
   const [{ result }] = await chrome.scripting.executeScript({
     target: { tabId: tab.id },
     world: "MAIN",
-    func: async (src) => {
+    func: async (src, expiresAt) => {
       try {
+        if (expiresAt && Date.now() > expiresAt) {
+          throw new Error("The command was stopped before the page could run it.");
+        }
         // Runs in the target page's MAIN world; governed by the page CSP, not
         // the extension CSP. Some strict-CSP pages disallow this — use the
         // debugger.eval command for those.
@@ -803,18 +1054,18 @@ async function evaluate(params) {
         return { ok: false, error: String(e?.message || e) };
       }
     },
-    args: [code]
+    args: [code, run?.expiresAt ?? null]
   });
   if (!result?.ok) throw new Error(result?.error || "evaluate failed");
   return result.value;
 }
 
-async function runInPage(action, params) {
-  const tab = await resolveTab(params);
+async function runInPage(action, params, run) {
+  const tab = await resolvePageTab(params, run);
   const [{ result }] = await chrome.scripting.executeScript({
     target: { tabId: tab.id },
     func: pageRunner,
-    args: [action, params]
+    args: [action, params, run?.expiresAt ?? null]
   });
   if (!result?.ok) throw new Error(result?.error || `${action} failed`);
   return result.value;
@@ -827,8 +1078,8 @@ async function runInPage(action, params) {
 //                     unavailable (DevTools open, restricted page).
 //   trusted        -> CDP only; synthetic -> in-page only.
 //   allFrames=true -> find one unambiguous frame, then synthetic-click there.
-async function click(params) {
-  const tab = await resolveTab(params);
+async function click(params, run) {
+  const tab = await resolvePageTab(params, run);
 
   if (params.allFrames) {
     if (!params.selector) {
@@ -837,7 +1088,7 @@ async function click(params) {
     const probes = await chrome.scripting.executeScript({
       target: { tabId: tab.id, allFrames: true },
       func: pageRunner,
-      args: ["find", params]
+      args: ["find", params, null]
     });
     const matches = probes.filter((probe) => probe.result?.ok && probe.result.value?.found);
     if (matches.length === 0) {
@@ -848,10 +1099,11 @@ async function click(params) {
         `More than one frame contains "${params.selector}". Use a more specific selector.`
       );
     }
+    assertStillRunning(run);
     const [{ result }] = await chrome.scripting.executeScript({
       target: { tabId: tab.id, frameIds: [matches[0].frameId] },
       func: pageRunner,
-      args: ["click", params]
+      args: ["click", params, run?.expiresAt ?? null]
     });
     if (!result?.ok) throw new Error(result?.error || "click failed");
     return { ...result.value, frameId: matches[0].frameId };
@@ -863,26 +1115,28 @@ async function click(params) {
     : params.trusted === false ? "synthetic"
     : "auto";
 
-  if (mode === "synthetic") return syntheticClick(tab, params);
+  if (mode === "synthetic") return syntheticClick(tab, params, run);
 
   try {
-    return await trustedClick(tab, params);
+    return await trustedClick(tab, params, run);
   } catch (error) {
     const message = String(error?.message || error);
     // Selector/coordinate misses fail identically both ways — don't retry those.
-    if (mode !== "auto" || /No element matches|requires either selector/.test(message)) {
+    // A stopped command must not come back as a second, synthetic click either.
+    if (run?.ended || mode !== "auto" || /No element matches|requires either selector/.test(message)) {
       throw error;
     }
-    const result = await syntheticClick(tab, params);
+    const result = await syntheticClick(tab, params, run);
     return { ...result, fallback: "synthetic", trustedError: message };
   }
 }
 
-async function syntheticClick(tab, params) {
+async function syntheticClick(tab, params, run) {
+  await waitUntilStill(tab.id, params, run);
   const [{ result }] = await chrome.scripting.executeScript({
     target: { tabId: tab.id },
     func: pageRunner,
-    args: ["click", params]
+    args: ["click", params, run?.expiresAt ?? null]
   });
   if (!result?.ok) throw new Error(result?.error || "click failed");
   return result.value;
@@ -894,7 +1148,7 @@ async function syntheticClick(tab, params) {
 // profiles without --silent-debugger-extension-api the debugger infobar
 // resizes the viewport, so attach-once keeps screenshot and click geometry
 // consistent for the whole session.
-async function trustedClick(tab, params) {
+async function trustedClick(tab, params, run) {
   const target = { tabId: tab.id };
   const button = params.button || "left";
   const clickCount = Math.max(1, Math.min(3, params.clickCount || 1));
@@ -903,6 +1157,7 @@ async function trustedClick(tab, params) {
   await attachDebugger({ target });
   try {
     // Locate AFTER attaching so any infobar-induced layout shift is included.
+    await waitUntilStill(tab.id, params, run);
     let coords;
     if (typeof params.x === "number" && typeof params.y === "number") {
       coords = { x: params.x, y: params.y };
@@ -916,14 +1171,18 @@ async function trustedClick(tab, params) {
     if (probe) coords = { x: probe.x, y: probe.y };
 
     const base = { x: coords.x, y: coords.y, button, modifiers };
-    await chrome.debugger.sendCommand(target, "Input.dispatchMouseEvent", {
-      ...base, type: "mouseMoved", button: "none"
-    });
+    // On a hidden page Chrome holds the hover step back for 5 seconds, while the
+    // click itself lands at once.
+    if (!probe?.hidden) {
+      await sendInput(run, target, "Input.dispatchMouseEvent", {
+        ...base, type: "mouseMoved", button: "none"
+      });
+    }
     for (let count = 1; count <= clickCount; count += 1) {
-      await chrome.debugger.sendCommand(target, "Input.dispatchMouseEvent", {
+      await sendInput(run, target, "Input.dispatchMouseEvent", {
         ...base, type: "mousePressed", clickCount: count
       });
-      await chrome.debugger.sendCommand(target, "Input.dispatchMouseEvent", {
+      await sendInput(run, target, "Input.dispatchMouseEvent", {
         ...base, type: "mouseReleased", clickCount: count
       });
     }
@@ -940,6 +1199,16 @@ async function trustedClick(tab, params) {
       attachedDebugTargets.delete(targetKey(target));
     }
   }
+}
+
+// Wait for the spot at a selector or point to stop moving. This is best effort:
+// Chrome refuses scripts on its own pages, where a click can still go ahead.
+async function waitUntilStill(tabId, spot, run) {
+  await chrome.scripting.executeScript({
+    target: { tabId },
+    func: pageRunner,
+    args: ["settle", spot, run?.expiresAt ?? null]
+  }).catch(() => {});
 }
 
 async function locateSelectorCenter(tabId, selector) {
@@ -989,6 +1258,7 @@ async function probePoint(tabId, x, y) {
       return {
         x: cx,
         y: cy,
+        hidden: document.visibilityState === "hidden",
         element: el ? {
           tag: el.tagName.toLowerCase(),
           id: el.id || null,
@@ -1012,24 +1282,25 @@ function cdpModifierMask(m) {
 // use the fast in-page native-setter path; rich editors (and trusted=true) go
 // through CDP Input.insertText, which produces the isTrusted keyboard input
 // that editor frameworks (Lexical, Draft.js, ProseMirror, Gmail) require.
-async function typeText(params) {
+async function typeText(params, run) {
   if (!params.selector || typeof params.selector !== "string") {
     throw new Error("browser_type requires a selector.");
   }
-  const tab = await resolveTab(params);
+  const tab = await resolvePageTab(params, run);
   const [{ result: focusResult }] = await chrome.scripting.executeScript({
     target: { tabId: tab.id },
     func: pageRunner,
-    args: ["focusForTyping", params]
+    args: ["focusForTyping", params, run?.expiresAt ?? null]
   });
   if (!focusResult?.ok) throw new Error(focusResult?.error || "type failed");
   const kind = focusResult.value.kind;
 
   if (kind === "input" && !params.trusted) {
+    assertStillRunning(run);
     const [{ result }] = await chrome.scripting.executeScript({
       target: { tabId: tab.id },
       func: pageRunner,
-      args: ["type", params]
+      args: ["type", params, run?.expiresAt ?? null]
     });
     if (!result?.ok) throw new Error(result?.error || "type failed");
     return result.value;
@@ -1040,10 +1311,10 @@ async function typeText(params) {
   try {
     const text = String(params.text ?? "");
     if (text) {
-      await chrome.debugger.sendCommand(target, "Input.insertText", { text });
+      await sendInput(run, target, "Input.insertText", { text });
     }
     if (params.submit) {
-      await pressEnterViaCdp(target);
+      await pressEnterViaCdp(target, run);
     }
     return {
       typed: text.length,
@@ -1060,12 +1331,12 @@ async function typeText(params) {
   }
 }
 
-async function pressEnterViaCdp(target) {
+async function pressEnterViaCdp(target, run) {
   const base = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 };
-  await chrome.debugger.sendCommand(target, "Input.dispatchKeyEvent", {
+  await sendInput(run, target, "Input.dispatchKeyEvent", {
     ...base, type: "keyDown", text: "\r", unmodifiedText: "\r"
   });
-  await chrome.debugger.sendCommand(target, "Input.dispatchKeyEvent", { ...base, type: "keyUp" });
+  await sendInput(run, target, "Input.dispatchKeyEvent", { ...base, type: "keyUp" });
 }
 
 const KEY_DEFS = {
@@ -1102,10 +1373,13 @@ function resolveKeyDef(name) {
 
 // Trusted key press through CDP — the only way keyboard shortcuts, Enter in
 // rich editors, arrow navigation and Escape reliably work on modern sites.
-async function pressKey(params) {
+async function pressKey(params, run) {
   const tab = await resolveTab(params);
+  if (run) run.tabId = tab.id;
   const target = { tabId: tab.id };
   const def = resolveKeyDef(params.key);
+  const dialog = openDialogs.get(tab.id);
+  if (dialog) return answerDialog(target, dialog, def.key);
   const modifiers = cdpModifierMask(params.modifiers);
   const repeat = Math.max(1, Math.min(20, Number(params.repeat) || 1));
   // Ctrl/Alt/Meta combos are shortcuts, not text insertion; Shift alone still types.
@@ -1114,7 +1388,7 @@ async function pressKey(params) {
   await attachDebugger({ target });
   try {
     for (let index = 0; index < repeat; index += 1) {
-      await chrome.debugger.sendCommand(target, "Input.dispatchKeyEvent", {
+      await sendInput(run, target, "Input.dispatchKeyEvent", {
         type: text ? "keyDown" : "rawKeyDown",
         key: def.key,
         code: def.code,
@@ -1123,7 +1397,7 @@ async function pressKey(params) {
         modifiers,
         ...(text ? { text, unmodifiedText: text } : {})
       });
-      await chrome.debugger.sendCommand(target, "Input.dispatchKeyEvent", {
+      await sendInput(run, target, "Input.dispatchKeyEvent", {
         type: "keyUp",
         key: def.key,
         code: def.code,
@@ -1141,13 +1415,36 @@ async function pressKey(params) {
   }
 }
 
+// Key events go to the page and cannot reach a pop-up box, so Enter and Escape
+// are turned into its two answers.
+async function answerDialog(target, dialog, key) {
+  if (key !== "Enter" && key !== "Escape") {
+    throw new Error(`${describeDialog(dialog)} ${DIALOG_HELP}`);
+  }
+  const accepted = key === "Enter";
+  // Forget this box before answering: the answer can open another one at once.
+  openDialogs.delete(target.tabId);
+  await chrome.debugger.sendCommand(target, "Page.handleJavaScriptDialog", {
+    accept: accepted,
+    ...(dialog.type === "prompt" ? { promptText: dialog.defaultPrompt } : {})
+  });
+  return { pressed: key, dialog, accepted };
+}
+
 // Scroll: in-page by default (window, element-into-view, or inside an
 // element's own scroll container); trusted=true dispatches a real mouse-wheel
 // event via CDP for virtualized lists and scroll-hijacking pages.
-async function scroll(params) {
-  const tab = await resolveTab(params);
+async function scroll(params, run) {
+  const tab = await resolvePageTab(params, run);
 
   if (params.trusted && !params.selector) {
+    if (!tab.active) {
+      throw new Error(
+        "A trusted scroll needs the tab to be visible in its window. " +
+        "Use browser_switch_tab first, or scroll without trusted."
+      );
+    }
+    await bringTabIntoView(tab);
     const target = { tabId: tab.id };
     await attachDebugger({ target });
     try {
@@ -1157,13 +1454,16 @@ async function scroll(params) {
       });
       const atX = typeof params.atX === "number" ? params.atX : Math.floor((vp?.w || 800) / 2);
       const atY = typeof params.atY === "number" ? params.atY : Math.floor((vp?.h || 600) / 2);
-      await chrome.debugger.sendCommand(target, "Input.dispatchMouseEvent", {
+      await sendInput(run, target, "Input.dispatchMouseEvent", {
         type: "mouseWheel",
         x: atX,
         y: atY,
         deltaX: params.x || 0,
         deltaY: params.y || 0
       });
+      // Chrome answers while the page is still gliding, so whatever ran next
+      // would see it mid-scroll.
+      await waitUntilStill(tab.id, { x: atX, y: atY }, run);
       return { trusted: true, wheel: { deltaX: params.x || 0, deltaY: params.y || 0, atX, atY } };
     } finally {
       if (params.detach === true) {
@@ -1173,13 +1473,18 @@ async function scroll(params) {
     }
   }
 
-  return runInPage("scroll", params);
+  return runInPage("scroll", params, run);
 }
 
 // Self-contained page-side runner. Cannot reference outer scope.
-function pageRunner(action, params) {
+function pageRunner(action, params, expiresAt) {
   const ok = (value) => ({ ok: true, value });
   const err = (e) => ({ ok: false, error: String(e?.message || e) });
+
+  // A blocked page can run this long after the command was given up on.
+  if (expiresAt && Date.now() > expiresAt) {
+    return err("The command was stopped before the page could run it.");
+  }
 
   function setNativeValue(el, value) {
     const proto = el.tagName === "TEXTAREA"
@@ -1274,6 +1579,34 @@ function pageRunner(action, params) {
       return ok({
         found: Boolean(target),
         tag: target?.tagName?.toLowerCase() || null
+      });
+    }
+
+    // A wheel or key scroll keeps gliding for a moment, which would carry the
+    // target away from a click aimed now. Steps are counted, not just time,
+    // because a busy page can go a long while without moving anything.
+    if (action === "settle") {
+      const position = () => {
+        const el = typeof params.x === "number" && typeof params.y === "number"
+          ? deepElementFromPoint(params.x, params.y)
+          : deepQuery(document, params.selector);
+        const box = el?.getBoundingClientRect();
+        return box ? [box.left, box.top, box.width, box.height].join() : "";
+      };
+      return new Promise((resolve) => {
+        const giveUpAt = Date.now() + 2000;
+        let last = position();
+        let stillSteps = 0;
+        const tick = () => {
+          const now = position();
+          stillSteps = now === last ? stillSteps + 1 : 0;
+          last = now;
+          // Nothing moves on a hidden page, because Chrome does not draw it.
+          const done = stillSteps >= 5 || document.visibilityState === "hidden";
+          if (done || Date.now() > giveUpAt) return resolve(ok({ still: done }));
+          setTimeout(tick, 20);
+        };
+        tick();
       });
     }
 
@@ -1412,16 +1745,16 @@ async function switchTab(tabId) {
   return { id: tab.id, url: tab.url, title: tab.title };
 }
 
-async function goBack(params) {
-  const tab = await resolveTab(params);
+async function goBack(params, run) {
+  const tab = await resolvePageTab(params, run);
   await chrome.tabs.goBack(tab.id);
   await waitForTabComplete(tab.id);
   const updated = await chrome.tabs.get(tab.id);
   return { url: updated.url, title: updated.title };
 }
 
-async function goForward(params) {
-  const tab = await resolveTab(params);
+async function goForward(params, run) {
+  const tab = await resolvePageTab(params, run);
   await chrome.tabs.goForward(tab.id);
   await waitForTabComplete(tab.id);
   const updated = await chrome.tabs.get(tab.id);
@@ -1481,7 +1814,23 @@ async function attachDebugger(params) {
 
   await chrome.debugger.attach(target, params.version || "1.3");
   attachedDebugTargets.add(key);
+  if (typeof target.tabId === "number") {
+    // Page events announce pop-up boxes. Not awaited, because a page that is
+    // already blocked would never answer.
+    chrome.debugger.sendCommand(target, "Page.enable").catch(() => {});
+  }
   return { attached: true, target };
+}
+
+function assertStillRunning(run) {
+  if (run?.ended) throw new Error("The command was already stopped.");
+}
+
+// Input for multi-step actions. A step that was stuck can wake up long after
+// its command was given up on, and must not go on to click or type.
+async function sendInput(run, target, method, params) {
+  assertStillRunning(run);
+  return chrome.debugger.sendCommand(target, method, params);
 }
 
 async function detachDebugger(params) {

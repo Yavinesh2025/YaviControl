@@ -77,6 +77,11 @@ assert(background.includes("connectToBridge({ force: true })"), "Manual reconnec
 assert(!background.includes("try { el.click(); }"), "Synthetic clicks must not activate an element twice.");
 assert(background.includes("bridgeMessageQueue"), "Bridge commands must be serialized to prevent unsafe interleaving.");
 assert(background.includes("INTERNAL_STORAGE_KEYS"), "Raw storage commands must preserve connection settings.");
+assert(background.includes("CONNECT_TIMEOUT_MS"), "Background must time out stalled connection attempts.");
+assert(background.includes("BRIDGE_RESPONSE_TIMEOUT_MS"), "Background must detect silent bridge sockets.");
+assert(background.includes("pulseBridgeKeepAlive"), "Background must run a heartbeat watchdog.");
+assert(background.includes("runWithLimit(message.command"), "Every bridge command must run with a time limit.");
+assert(background.includes("dropUnfinishedCommands();"), "A new bridge connection must not inherit a stuck command.");
 assert(background.includes('case "browser_press_key":'), "Background must handle trusted key presses.");
 assert(background.includes('"browser_press_key"'), "Capabilities must list browser_press_key.");
 
@@ -86,7 +91,7 @@ const popupCss = fs.readFileSync(path.join(root, "extension/styles.css"), "utf8"
 assert(popupHtml.includes('<form id="settingsForm">'), "Popup settings must use a keyboard-submittable form.");
 assert(popupHtml.includes('role="status"') && popupHtml.includes('aria-live="polite"'), "Popup status must be announced accessibly.");
 assert(popupHtml.includes('<fieldset id="settingsFieldset" disabled>'), "Popup controls must stay disabled until settings hydrate.");
-assert(!/<input id="autoReconnect"[^>]*\schecked(?:\s|>)/.test(popupHtml), "Auto reconnect must not use a hard-coded checked state.");
+assert(/<input id="autoReconnect"[^>]*\schecked[^>]*\sdisabled(?:\s|>)/.test(popupHtml), "Always-on reconnect must be visibly enabled and locked.");
 assert(popupJs.includes("savedSettings") && popupJs.includes("dirty"), "Popup must protect unsaved settings from status polling.");
 assert(!popupJs.includes("setInterval("), "Popup polling must not overlap through setInterval.");
 assert(popupCss.includes(":focus-visible"), "Popup controls must have deliberate keyboard focus styles.");
@@ -97,6 +102,7 @@ assert(server.includes("originMatch") && server.includes("[a-p]{32}"), "Bridge m
 assert(server.includes("127.0.0.1"), "Bridge must bind to localhost by default.");
 assert(server.includes("YAVICONTROL_PORT"), "Bridge must read the YAVICONTROL_PORT env var.");
 assert(server.includes("Browser-originated HTTP commands are not allowed."), "Bridge must reject browser-originated HTTP commands.");
+assert(server.includes('peer.sendJson({ type: "pong"'), "Bridge must acknowledge extension heartbeat pings.");
 assert(server.includes("Content-Type: application/json"), "Bridge must require JSON command requests.");
 assert(server.includes("entry.peer !== peer"), "Bridge responses must be bound to the originating extension peer.");
 assert(server.includes('"browser_press_key"'), "Bridge command list must include browser_press_key.");
@@ -117,6 +123,8 @@ const tests = fs.readFileSync(path.join(root, "tools/test.js"), "utf8");
 assert(tests.includes("popupStateManagement"), "Regression tests must cover popup state management.");
 assert(tests.includes("backgroundReconnect"), "Regression tests must cover forced manual reconnect.");
 assert(tests.includes("bridgeHandshakeGate"), "Regression tests must cover the WebSocket hello gate.");
+assert(tests.includes("stuckCommands"), "Regression tests must cover stuck commands.");
+assert(tests.includes("movingPage"), "Regression tests must cover clicks on a page that is still scrolling.");
 
 const launcher = fs.readFileSync(path.join(root, "tools/launch-chrome.js"), "utf8");
 assert(launcher.includes("Extensions.loadUnpacked"), "Chrome launcher must use CDP Extensions.loadUnpacked.");
