@@ -21,6 +21,7 @@ async function main() {
   await testStuckCommands();
   await testPopupBoxes();
   await testHiddenWindow();
+  await testMovingPage();
   await testBridgeHandshakeGate();
 
   console.log(JSON.stringify({
@@ -470,6 +471,52 @@ async function testHiddenWindow() {
   checks.hiddenWindow = true;
 }
 
+// Chrome reports a wheel scroll done while the page is still gliding, so a click
+// aimed straight away used to land where its target had been.
+async function testMovingPage() {
+  const bg = await loadBackground();
+  const socket = bg.open();
+  let stopMoving;
+  bg.onPageAction.settle = () => new Promise((resolve) => { stopMoving = resolve; });
+
+  const click = bg.send(socket, "browser_click", { x: 5, y: 5 }, 5000);
+  await delay(20);
+  assert(stopMoving && bg.input.length === 0, "A click must wait until its target has stopped moving.");
+  stopMoving();
+  assert((await bg.reply(click)).ok && bg.input.includes("mousePressed"), "A click must go ahead once the page is still.");
+
+  const wheel = bg.send(socket, "browser_scroll", { y: 50, trusted: true }, 5000);
+  await delay(20);
+  assert(bg.input.includes("mouseWheel") && !bg.answer(wheel), "A real scroll must not report done while the page is moving.");
+  stopMoving();
+  assert((await bg.reply(wheel)).ok, "A real scroll must report done once the page is still.");
+
+  // The page side of the wait, with an element that glides for 200 ms.
+  let top = 400;
+  const element = { getBoundingClientRect: () => ({ left: 0, top, width: 50, height: 20 }) };
+  bg.context.document = { visibilityState: "visible", querySelector: () => element };
+  const settle = async () => {
+    const startedAt = Date.now();
+    const { value } = await bg.context.pageRunner("settle", { selector: "#ok" }, null);
+    return { still: value.still, ms: Date.now() - startedAt };
+  };
+  const glide = setInterval(() => { top -= 5; }, 5);
+  setTimeout(() => clearInterval(glide), 200);
+  const glided = await settle();
+  assert(glided.still && glided.ms >= 200, "The wait must outlast the movement.");
+
+  const endless = setInterval(() => { top -= 5; }, 5);
+  bg.context.document.visibilityState = "hidden";
+  assert((await settle()).ms < 50, "A hidden page must not delay clicks.");
+  bg.context.document.visibilityState = "visible";
+  const restless = await settle();
+  clearInterval(endless);
+  assert(!restless.still && restless.ms < 3000, "Something that never stops moving must not block clicks for long.");
+
+  bg.context.closeSocket();
+  checks.movingPage = true;
+}
+
 // Runs background.js against a fake Chrome whose answers each test can change.
 async function loadBackground() {
   const sockets = [];
@@ -479,6 +526,7 @@ async function loadBackground() {
     visibility: "visible",
     evaluate: async () => [{ result: { ok: true, value: null } }],
     onInput: {},
+    onPageAction: {},
     onDetach() {},
     onWindowUpdate() {},
     input: [],
@@ -549,6 +597,7 @@ async function loadBackground() {
         if (world === "MAIN") return bg.evaluate();
         if (typeof args[0] === "string") { // pageRunner(action, params, expiresAt)
           bg.pageActions.push(args[0]);
+          await bg.onPageAction[args[0]]?.();
           return [{ result: { ok: true, value: {} } }];
         }
         if (typeof args[0] === "number") { // probePoint(x, y)

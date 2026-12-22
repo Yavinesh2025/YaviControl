@@ -124,6 +124,7 @@ assert(tests.includes("popupStateManagement"), "Regression tests must cover popu
 assert(tests.includes("backgroundReconnect"), "Regression tests must cover forced manual reconnect.");
 assert(tests.includes("bridgeHandshakeGate"), "Regression tests must cover the WebSocket hello gate.");
 assert(tests.includes("stuckCommands"), "Regression tests must cover stuck commands.");
+assert(tests.includes("movingPage"), "Regression tests must cover clicks on a page that is still scrolling.");
 
 const launcher = fs.readFileSync(path.join(root, "tools/launch-chrome.js"), "utf8");
 assert(launcher.includes("Extensions.loadUnpacked"), "Chrome launcher must use CDP Extensions.loadUnpacked.");

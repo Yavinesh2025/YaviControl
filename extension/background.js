@@ -1132,6 +1132,7 @@ async function click(params, run) {
 }
 
 async function syntheticClick(tab, params, run) {
+  await waitUntilStill(tab.id, params, run);
   const [{ result }] = await chrome.scripting.executeScript({
     target: { tabId: tab.id },
     func: pageRunner,
@@ -1156,6 +1157,7 @@ async function trustedClick(tab, params, run) {
   await attachDebugger({ target });
   try {
     // Locate AFTER attaching so any infobar-induced layout shift is included.
+    await waitUntilStill(tab.id, params, run);
     let coords;
     if (typeof params.x === "number" && typeof params.y === "number") {
       coords = { x: params.x, y: params.y };
@@ -1197,6 +1199,16 @@ async function trustedClick(tab, params, run) {
       attachedDebugTargets.delete(targetKey(target));
     }
   }
+}
+
+// Wait for the spot at a selector or point to stop moving. This is best effort:
+// Chrome refuses scripts on its own pages, where a click can still go ahead.
+async function waitUntilStill(tabId, spot, run) {
+  await chrome.scripting.executeScript({
+    target: { tabId },
+    func: pageRunner,
+    args: ["settle", spot, run?.expiresAt ?? null]
+  }).catch(() => {});
 }
 
 async function locateSelectorCenter(tabId, selector) {
@@ -1449,6 +1461,9 @@ async function scroll(params, run) {
         deltaX: params.x || 0,
         deltaY: params.y || 0
       });
+      // Chrome answers while the page is still gliding, so whatever ran next
+      // would see it mid-scroll.
+      await waitUntilStill(tab.id, { x: atX, y: atY }, run);
       return { trusted: true, wheel: { deltaX: params.x || 0, deltaY: params.y || 0, atX, atY } };
     } finally {
       if (params.detach === true) {
@@ -1564,6 +1579,34 @@ function pageRunner(action, params, expiresAt) {
       return ok({
         found: Boolean(target),
         tag: target?.tagName?.toLowerCase() || null
+      });
+    }
+
+    // A wheel or key scroll keeps gliding for a moment, which would carry the
+    // target away from a click aimed now. Steps are counted, not just time,
+    // because a busy page can go a long while without moving anything.
+    if (action === "settle") {
+      const position = () => {
+        const el = typeof params.x === "number" && typeof params.y === "number"
+          ? deepElementFromPoint(params.x, params.y)
+          : deepQuery(document, params.selector);
+        const box = el?.getBoundingClientRect();
+        return box ? [box.left, box.top, box.width, box.height].join() : "";
+      };
+      return new Promise((resolve) => {
+        const giveUpAt = Date.now() + 2000;
+        let last = position();
+        let stillSteps = 0;
+        const tick = () => {
+          const now = position();
+          stillSteps = now === last ? stillSteps + 1 : 0;
+          last = now;
+          // Nothing moves on a hidden page, because Chrome does not draw it.
+          const done = stillSteps >= 5 || document.visibilityState === "hidden";
+          if (done || Date.now() > giveUpAt) return resolve(ok({ still: done }));
+          setTimeout(tick, 20);
+        };
+        tick();
       });
     }
 
