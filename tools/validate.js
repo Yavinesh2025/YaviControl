@@ -80,6 +80,8 @@ assert(background.includes("INTERNAL_STORAGE_KEYS"), "Raw storage commands must 
 assert(background.includes("CONNECT_TIMEOUT_MS"), "Background must time out stalled connection attempts.");
 assert(background.includes("BRIDGE_RESPONSE_TIMEOUT_MS"), "Background must detect silent bridge sockets.");
 assert(background.includes("pulseBridgeKeepAlive"), "Background must run a heartbeat watchdog.");
+assert(background.includes("runWithLimit(message.command"), "Every bridge command must run with a time limit.");
+assert(background.includes("dropUnfinishedCommands();"), "A new bridge connection must not inherit a stuck command.");
 assert(background.includes('case "browser_press_key":'), "Background must handle trusted key presses.");
 assert(background.includes('"browser_press_key"'), "Capabilities must list browser_press_key.");
 
@@ -121,6 +123,7 @@ const tests = fs.readFileSync(path.join(root, "tools/test.js"), "utf8");
 assert(tests.includes("popupStateManagement"), "Regression tests must cover popup state management.");
 assert(tests.includes("backgroundReconnect"), "Regression tests must cover forced manual reconnect.");
 assert(tests.includes("bridgeHandshakeGate"), "Regression tests must cover the WebSocket hello gate.");
+assert(tests.includes("stuckCommands"), "Regression tests must cover stuck commands.");
 
 const launcher = fs.readFileSync(path.join(root, "tools/launch-chrome.js"), "utf8");
 assert(launcher.includes("Extensions.loadUnpacked"), "Chrome launcher must use CDP Extensions.loadUnpacked.");

@@ -18,6 +18,9 @@ async function main() {
   await testPopupStateManagement();
   await testBackgroundReconnectBehavior();
   await testBrowserCommandsHonorTabId();
+  await testStuckCommands();
+  await testPopupBoxes();
+  await testHiddenWindow();
   await testBridgeHandshakeGate();
 
   console.log(JSON.stringify({
@@ -210,7 +213,7 @@ async function testBackgroundReconnectBehavior() {
     },
     windows: { onCreated: event() },
     webNavigation: { onCommitted: event() },
-    debugger: { onDetach: event() },
+    debugger: { onDetach: event(), onEvent: event() },
     action: {
       setBadgeText: async () => {},
       setBadgeBackgroundColor: async () => {},
@@ -327,7 +330,7 @@ async function testBrowserCommandsHonorTabId() {
     },
     windows: { onCreated: event() },
     webNavigation: { onCommitted: event() },
-    debugger: { onDetach: event() },
+    debugger: { onDetach: event(), onEvent: event() },
     action: {
       setBadgeText: async () => {},
       setBadgeBackgroundColor: async () => {},
@@ -376,7 +379,244 @@ async function testBrowserCommandsHonorTabId() {
     "browser_navigate must reject an unknown tabId instead of falling back to the active tab."
   );
 
+  context.closeSocket(); // Its reconnect loop would keep this process alive.
   checks.browserCommandsHonorTabId = true;
+}
+
+// One Chrome call that never finished used to block every later command from
+// every client, even after Reconnect.
+async function testStuckCommands() {
+  const bg = await loadBackground();
+  const first = bg.open();
+  bg.evaluate = () => new Promise(() => {});
+
+  const stuck = bg.send(first, "browser_evaluate", { code: "await new Promise(() => {})" }, 600);
+  const waiting = bg.send(first, "browser_get_content", {}, 5000);
+  const lookup = await bg.reply(bg.send(first, "browser_list_tabs", {}, 5000));
+  assert(lookup.ok, "Tab lookups must be answered while another command is stuck.");
+  assert(!bg.answer(stuck), "The stuck command must still be running at this point.");
+  const stopped = await bg.reply(stuck);
+  assert(!stopped.ok && stopped.error.message.includes("did not finish"), "A stuck command must be stopped and reported.");
+  assert((await bg.reply(waiting)).ok, "The next command must run once the stuck one is stopped.");
+
+  bg.send(first, "browser_evaluate", { code: "await new Promise(() => {})" }, 60000);
+  await flush();
+  await bg.context.handleRuntimeMessage({ type: "reconnect" });
+  const second = bg.open();
+  const afterReconnect = await bg.reply(bg.send(second, "browser_get_content", {}, 5000), 1000);
+  assert(afterReconnect.ok, "Reconnect must clear a stuck command.");
+
+  // Chrome fails a pending debugger call when it is detached. That failure must
+  // not turn the stopped click into a synthetic one.
+  let failHover;
+  bg.onInput.mouseMoved = () => new Promise((resolve, reject) => { failHover = reject; });
+  bg.onDetach = () => failHover(new Error("Detached while handling command."));
+  const click = await bg.reply(bg.send(second, "browser_click", { x: 5, y: 5 }, 600));
+  assert(!click.ok && click.error.message.includes("did not finish"), "A stuck click must be stopped and reported.");
+  await delay(20);
+  assert(bg.detachCount === 1, "Stopping a stuck debugger call must detach it.");
+  assert(!bg.input.includes("mousePressed") && !bg.pageActions.includes("click"), "A stopped click must never reach the page later.");
+
+  bg.context.closeSocket();
+  checks.stuckCommands = true;
+}
+
+async function testPopupBoxes() {
+  const bg = await loadBackground();
+  const socket = bg.open();
+  bg.onInput.mouseReleased = () => {
+    bg.fireDebuggerEvent("Page.javascriptDialogOpening", { type: "confirm", message: "Delete this?" });
+    return new Promise(() => {}); // Chrome holds the click until the box is answered.
+  };
+
+  const click = await bg.reply(bg.send(socket, "browser_click", { x: 5, y: 5 }, 5000), 1000);
+  assert(click.ok && click.result.dialog.message === "Delete this?", "A click that opens a pop-up box must report it.");
+  const read = await bg.reply(bg.send(socket, "browser_get_content", {}, 5000), 1000);
+  assert(!read.ok && read.error.message.includes("Delete this?"), "Page commands must explain an open pop-up box.");
+  const letter = await bg.reply(bg.send(socket, "browser_press_key", { key: "a" }, 5000), 1000);
+  assert(!letter.ok, "Only Enter and Escape may answer a pop-up box.");
+
+  const cancel = await bg.reply(bg.send(socket, "browser_press_key", { key: "Escape" }, 5000), 1000);
+  assert(cancel.ok && cancel.result.accepted === false, "Escape must cancel a pop-up box.");
+  const answer = bg.cdp.find((call) => call.method === "Page.handleJavaScriptDialog");
+  assert(answer?.params.accept === false, "The answer must reach Chrome.");
+  assert((await bg.reply(bg.send(socket, "browser_get_content", {}, 5000), 1000)).ok, "Page commands must work after the box is answered.");
+
+  bg.context.closeSocket();
+  checks.popupBoxes = true;
+}
+
+async function testHiddenWindow() {
+  const bg = await loadBackground();
+  const socket = bg.open();
+
+  bg.visibility = "hidden";
+  const click = await bg.reply(bg.send(socket, "browser_click", { x: 5, y: 5 }, 5000));
+  assert(click.ok && bg.input.includes("mousePressed"), "Clicks must work while Chrome is hidden.");
+  assert(!bg.input.includes("mouseMoved"), "Hidden clicks must skip the hover step that Chrome delays.");
+  assert(bg.windowUpdates.length === 0, "Clicks must not pull Chrome to the front.");
+
+  bg.onWindowUpdate = (info) => { if (info.focused) bg.visibility = "visible"; };
+  const shot = await bg.reply(bg.send(socket, "browser_screenshot", {}, 5000));
+  assert(shot.ok && bg.capturedWhile.join() === "visible", "Screenshots must bring a hidden window forward first.");
+
+  bg.visibility = "hidden";
+  bg.onWindowUpdate = () => {};
+  const locked = await bg.reply(bg.send(socket, "browser_screenshot", {}, 9000));
+  assert(!locked.ok && locked.error.message.includes("could not be brought to the front"), "A window that stays hidden must be explained.");
+  assert(bg.capturedWhile.length === 1, "A hidden window must never be captured, because Chrome may not answer.");
+
+  bg.context.closeSocket();
+  checks.hiddenWindow = true;
+}
+
+// Runs background.js against a fake Chrome whose answers each test can change.
+async function loadBackground() {
+  const sockets = [];
+  const debuggerListeners = [];
+  const tab = { id: 1, active: true, status: "complete", url: "https://app.example/", title: "App", windowId: 10 };
+  const bg = {
+    visibility: "visible",
+    evaluate: async () => [{ result: { ok: true, value: null } }],
+    onInput: {},
+    onDetach() {},
+    onWindowUpdate() {},
+    input: [],
+    cdp: [],
+    pageActions: [],
+    windowUpdates: [],
+    capturedWhile: [],
+    detachCount: 0
+  };
+
+  class FakeWebSocket {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSED = 3;
+
+    constructor() {
+      this.readyState = FakeWebSocket.CONNECTING;
+      this.listeners = new Map();
+      this.sent = [];
+      sockets.push(this);
+    }
+
+    addEventListener(type, listener) { this.listeners.set(type, listener); }
+    send(payload) { this.sent.push(JSON.parse(payload)); }
+    close() {
+      this.readyState = FakeWebSocket.CLOSED;
+      this.listeners.get("close")?.();
+    }
+  }
+
+  const event = () => ({ addListener() {}, removeListener() {} });
+  const chrome = {
+    runtime: {
+      id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      getManifest: () => ({ version: "1.0.0" }),
+      onInstalled: event(),
+      onStartup: event(),
+      onMessage: event()
+    },
+    storage: {
+      local: {
+        async get(defaults) { return Array.isArray(defaults) ? {} : { ...defaults }; },
+        async set() {}
+      }
+    },
+    alarms: { create() {}, onAlarm: event() },
+    tabs: {
+      onCreated: event(),
+      onUpdated: event(),
+      onRemoved: event(),
+      query: async () => [tab],
+      get: async () => tab,
+      async captureVisibleTab() {
+        bg.capturedWhile.push(bg.visibility);
+        return "data:image/png;base64,AAAA";
+      }
+    },
+    windows: {
+      onCreated: event(),
+      get: async () => ({ id: 10, state: "normal" }),
+      async update(windowId, info) {
+        bg.windowUpdates.push(info);
+        bg.onWindowUpdate(info);
+      }
+    },
+    scripting: {
+      async executeScript({ world, func, args = [] }) {
+        if (world === "MAIN") return bg.evaluate();
+        if (typeof args[0] === "string") { // pageRunner(action, params, expiresAt)
+          bg.pageActions.push(args[0]);
+          return [{ result: { ok: true, value: {} } }];
+        }
+        if (typeof args[0] === "number") { // probePoint(x, y)
+          return [{ result: { x: args[0], y: args[1], hidden: bg.visibility === "hidden", element: null } }];
+        }
+        if (String(func).includes("visibilityState")) return [{ result: bg.visibility }];
+        return [{ result: { width: 10, height: 10, text: "page text" } }];
+      }
+    },
+    webNavigation: { onCommitted: event() },
+    debugger: {
+      onDetach: event(),
+      onEvent: { addListener(listener) { debuggerListeners.push(listener); } },
+      async attach() {},
+      async detach() {
+        bg.detachCount += 1;
+        bg.onDetach();
+      },
+      async sendCommand(target, method, params) {
+        bg.cdp.push({ method, params });
+        if (method.startsWith("Input.")) bg.input.push(params.type);
+        return bg.onInput[params?.type]?.() ?? {};
+      }
+    },
+    action: {
+      setBadgeText: async () => {},
+      setBadgeBackgroundColor: async () => {},
+      setTitle: async () => {}
+    }
+  };
+
+  bg.context = vm.createContext({
+    console, chrome, WebSocket: FakeWebSocket, URL,
+    setTimeout, clearTimeout, setInterval, clearInterval
+  });
+  vm.runInContext(read("extension/background.js"), bg.context, { filename: "background.js" });
+  await flush();
+  await flush();
+  await flush();
+
+  bg.open = () => {
+    const socket = sockets.at(-1);
+    socket.readyState = FakeWebSocket.OPEN;
+    socket.listeners.get("open")();
+    return socket;
+  };
+  bg.fireDebuggerEvent = (method, params) => {
+    for (const listener of debuggerListeners) listener({ tabId: tab.id }, method, params);
+  };
+  let counter = 0;
+  bg.send = (socket, command, params, timeoutMs) => {
+    const id = `test-${++counter}`;
+    socket.listeners.get("message")({
+      data: JSON.stringify({ id, type: "command", command, params, deadlineAt: Date.now() + timeoutMs })
+    });
+    return { socket, id, command };
+  };
+  bg.answer = ({ socket, id }) => socket.sent.find((message) => message.id === id);
+  bg.reply = async (sent, withinMs = 6000) => {
+    const giveUpAt = Date.now() + withinMs;
+    while (Date.now() < giveUpAt) {
+      const message = bg.answer(sent);
+      if (message) return message;
+      await delay(5);
+    }
+    throw new Error(`${sent.command} got no answer within ${withinMs} ms.`);
+  };
+  return bg;
 }
 
 async function testBridgeHandshakeGate() {
@@ -762,4 +1002,8 @@ function delay(ms) {
 main().catch((error) => {
   console.error(error.stack || error.message || error);
   process.exitCode = 1;
-}).finally(cleanup);
+}).finally(() => {
+  cleanup();
+  // A failed test can leave timers behind, so do not wait on them forever.
+  setTimeout(() => process.exit(), 1000).unref();
+});

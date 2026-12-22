@@ -206,6 +206,21 @@ The service worker reconnects whenever Chrome starts or wakes, retries with a
 durable 30-second recovery alarm. The bridge acknowledges each application
 heartbeat and also runs its own WebSocket-level stale-peer checks.
 
+## Stuck commands and hidden windows
+
+Commands run one at a time, so each one has a limit: 20 seconds for quick
+actions (click, type, key press, screenshot, scroll, read, switch tab), and just
+under the caller's own timeout (45 seconds by default) for everything else. A
+command that hits its limit is stopped and reported, and the next one runs.
+**Reconnect** also drops a stuck command.
+
+Chrome stops drawing a window that is minimized or fully covered. Clicks and
+typing still work there. `browser_screenshot`, and `browser_scroll` with
+`trusted: true`, need a drawn page, so they bring the Chrome window forward.
+
+When a click opens an alert, confirm, or prompt box, the reply says so. Answer it
+with `browser_press_key`: Enter accepts, Escape cancels.
+
 ## Extension ID
 
 Pinned to:
@@ -238,6 +253,8 @@ Start with `node tools/yavi.js doctor`.
 | Extension repeatedly reconnects | Restart the bridge so it is using the same project version, then choose **Reconnect**. Always-on recovery cannot be disabled. |
 | More than one Chrome session connected | Run `doctor`, then set `YAVICONTROL_SESSION_ID` to the session you want. |
 | Port already in use | Reuse the running bridge, or set `YAVICONTROL_PORT` and save the same port in the popup. |
+| "did not finish within N seconds" | The page was busy or showing a pop-up box. Look at the tab, then try again. |
+| "could not be brought to the front" | Unlock the screen or show the Chrome window, then try again. |
 | Extension updated while popup was open | Close and reopen the popup so it binds to the new service worker. |
 | A Chrome internal page won't respond | Navigate to a normal `http://`/`https://` page — Chrome blocks extensions on internal and Web Store pages. |
 
