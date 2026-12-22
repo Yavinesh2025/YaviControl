@@ -1,9 +1,24 @@
 {
   "name": "yavicontrol",
-  "version": "1.0.0",
-  "private": true,
-  "description": "One Chrome extension and local bridge that lets Claude Code (MCP) and Codex (HTTP/CLI) control Chrome.",
+  "version": "1.0.2",
+  "mcpName": "io.github.Yavinesh2025/yavicontrol",
+  "description": "Let Claude Code and OpenAI Codex control the Chrome you are already signed in to: an MCP server, a local bridge and a Chrome extension.",
   "type": "commonjs",
+  "bin": {
+    "yavicontrol": "mcp/server.js",
+    "yavi": "tools/yavi.js"
+  },
+  "files": [
+    "bridge/",
+    "extension/",
+    "mcp/package.json",
+    "mcp/server.js",
+    "tools/launch-chrome.js",
+    "tools/yavi.js",
+    "server.json",
+    "README.md",
+    "LICENSE"
+  ],
   "scripts": {
     "start": "node bridge/server.js",
     "bridge": "node bridge/server.js",
@@ -14,13 +29,48 @@
     "validate": "node tools/validate.js",
     "smoke": "node tools/smoke.js",
     "test": "node tools/test.js",
+    "test:package": "node tools/test-package.js",
     "build:bundle": "node build/bundle.js",
     "build:exe": "node build/bundle.js && node build/make-exe.js",
     "test:build": "node tools/test-build.js",
-    "check": "node tools/validate.js && node tools/test.js && node tools/smoke.js"
+    "check": "node tools/validate.js && node tools/test.js && node tools/smoke.js",
+    "prepublishOnly": "npm run check"
   },
   "engines": {
     "node": ">=18"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "keywords": [
+    "mcp",
+    "mcp-server",
+    "model-context-protocol",
+    "claude",
+    "claude-code",
+    "codex",
+    "openai-codex",
+    "chrome",
+    "chrome-extension",
+    "chrome-devtools-protocol",
+    "browser",
+    "browser-automation",
+    "browser-control",
+    "automation",
+    "ai-agent"
+  ],
+  "license": "MIT",
+  "author": "Yavinesh2025",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Yavinesh2025/YaviControl.git"
+  },
+  "homepage": "https://github.com/Yavinesh2025/YaviControl#readme",
+  "bugs": {
+    "url": "https://github.com/Yavinesh2025/YaviControl/issues"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.29.0"
   },
   "devDependencies": {
     "esbuild": "^0.28.1",

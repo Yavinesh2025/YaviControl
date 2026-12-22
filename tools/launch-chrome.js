@@ -83,7 +83,7 @@ async function main() {
     `--user-data-dir=${profileDir}`,
     startUrl
   ], {
-    cwd: root,
+    cwd: os.homedir(),
     detached: !exitAfterVerify,
     stdio: ["ignore", "ignore", "pipe", "pipe", "pipe"],
     windowsHide: false
@@ -159,7 +159,7 @@ async function ensureBridge() {
   }
 
   bridgeProcess = spawn(process.execPath, [path.join(root, "bridge", "server.js")], {
-    cwd: root,
+    cwd: os.homedir(), // Windows locks the folder a program runs in, which would block updates.
     env: { ...process.env, YAVICONTROL_HOST: bridgeHost, YAVICONTROL_PORT: String(bridgePort) },
     detached: true,
     stdio: "ignore",
