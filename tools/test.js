@@ -43,6 +43,10 @@ function testStaticUxContract() {
   assert(!background.includes("try { el.click(); }"), "Synthetic click must not double-activate.");
   assert(background.includes("bridgeMessageQueue"), "Extension commands must be serialized.");
   assert(background.includes("INTERNAL_STORAGE_KEYS"), "Automation commands must preserve connection settings.");
+  assert(background.includes("CONNECT_TIMEOUT_MS"), "Extension must time out stalled bridge connections.");
+  assert(background.includes("BRIDGE_RESPONSE_TIMEOUT_MS"), "Extension must detect silent bridge sockets.");
+  assert(background.includes("pulseBridgeKeepAlive"), "Extension must run a heartbeat watchdog.");
+  assert(html.includes('id="autoReconnect" type="checkbox" checked disabled'), "Always-on reconnect must be visibly locked.");
   assert(background.includes('"Page.captureScreenshot"'), "Screenshots must fall back to CDP readback.");
   checks.staticUxContract = true;
 }
@@ -61,7 +65,7 @@ async function testPopupStateManagement() {
     connected: false,
     connecting: false,
     bridgeUrl: "ws://127.0.0.1:32177/ws",
-    autoReconnect: false,
+    autoReconnect: true,
     lastConnectedAt: null,
     lastError: "WebSocket connection failed."
   };
@@ -84,7 +88,7 @@ async function testPopupStateManagement() {
           if (message.type === "status") return { ok: true, status: { ...saved } };
           if (message.type === "settings") {
             saved.bridgeUrl = message.bridgeUrl;
-            saved.autoReconnect = message.autoReconnect;
+            saved.autoReconnect = true;
             return { ok: true, settings: { ...saved } };
           }
           if (message.type === "reconnect") {
@@ -118,7 +122,8 @@ async function testPopupStateManagement() {
   const reconnect = elements.get("reconnect");
 
   assert(bridgeUrl.value === saved.bridgeUrl, "Popup must hydrate the saved bridge URL.");
-  assert(autoReconnect.checked === false, "Popup must hydrate a disabled auto-reconnect setting.");
+  assert(autoReconnect.checked === true, "Popup must show always-on reconnect as enabled.");
+  assert(autoReconnect.disabled === true, "Popup must prevent disabling always-on reconnect.");
   assert(fieldset.disabled === false, "Settings must unlock after hydration.");
 
   const editedValue = "ws://localhost:45678/ws";
@@ -145,7 +150,7 @@ async function testBackgroundReconnectBehavior() {
   const sockets = [];
   const stored = {
     bridgeUrl: "ws://127.0.0.1:32177/ws",
-    autoReconnect: true
+    autoReconnect: false
   };
 
   class FakeWebSocket {
@@ -157,6 +162,7 @@ async function testBackgroundReconnectBehavior() {
       this.url = url;
       this.readyState = FakeWebSocket.CONNECTING;
       this.listeners = new Map();
+      this.sent = [];
       sockets.push(this);
     }
 
@@ -169,7 +175,9 @@ async function testBackgroundReconnectBehavior() {
       this.listeners.get("close")?.();
     }
 
-    send() {}
+    send(payload) {
+      this.sent.push(JSON.parse(payload));
+    }
   }
 
   const event = () => ({ addListener() {}, removeListener() {} });
@@ -223,19 +231,34 @@ async function testBackgroundReconnectBehavior() {
   vm.runInContext(read("extension/background.js"), context, { filename: "background.js" });
   await flush();
   await flush();
+  await flush();
   assert(sockets.length === 1, "Background must create its initial bridge socket.");
+  assert(stored.autoReconnect === true, "Startup must repair a legacy disabled reconnect setting.");
+
+  const firstSocket = sockets[0];
+  firstSocket.readyState = FakeWebSocket.OPEN;
+  firstSocket.listeners.get("open")?.();
+  await flush();
+  assert(firstSocket.sent.some((message) => message.type === "hello"), "Open socket must announce the extension.");
+  assert(firstSocket.sent.some((message) => message.type === "ping"), "Open socket must send an immediate heartbeat.");
+
+  firstSocket.listeners.get("message")?.({ data: JSON.stringify({ type: "pong", at: new Date().toISOString() }) });
+  await flush();
+  await flush();
+  const activeStatus = await context.handleRuntimeMessage({ type: "status" });
+  assert(activeStatus.status.lastBridgeActivityAt, "Heartbeat pong must update bridge activity.");
 
   await context.handleRuntimeMessage({
     type: "settings",
     bridgeUrl: stored.bridgeUrl,
     autoReconnect: false
   });
-  assert(stored.autoReconnect === false, "Auto reconnect setting must persist.");
+  assert(stored.autoReconnect === true, "Always-on reconnect must reject attempts to disable it.");
 
   await context.handleRuntimeMessage({ type: "reconnect" });
-  assert(sockets.length === 2, "Manual reconnect must create a socket while auto reconnect is disabled.");
+  assert(sockets.length === 2, "Manual reconnect must create a fresh socket.");
   const status = await context.handleRuntimeMessage({ type: "status" });
-  assert(status.status.autoReconnect === false, "Status must return the saved auto-reconnect setting.");
+  assert(status.status.autoReconnect === true, "Status must always report reconnect enabled.");
   assert(status.status.connecting === true, "Forced manual reconnect must report a connecting state.");
 
   await assertRejects(
@@ -246,6 +269,7 @@ async function testBackgroundReconnectBehavior() {
     }),
     "Remote bridge URL must be rejected."
   );
+  context.closeSocket();
   checks.backgroundReconnect = true;
 }
 
@@ -389,6 +413,17 @@ async function testBridgeHandshakeGate() {
   })));
   await waitForConnectionCount(port, 1);
 
+  const pongPromise = waitForServerJson(
+    accepted.socket,
+    (message) => message.type === "pong"
+  );
+  accepted.socket.write(maskedTextFrame(JSON.stringify({
+    type: "ping",
+    at: new Date().toISOString()
+  })));
+  const pong = await pongPromise;
+  assert(typeof pong.at === "string", "Bridge must acknowledge extension heartbeat pings.");
+
   const second = await attemptUpgrade(
     port,
     "chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -486,6 +521,76 @@ class FakeElement {
   removeAttribute(name) {
     this.attributes.delete(name);
   }
+}
+
+function waitForServerJson(socket, predicate, timeoutMs = 2000) {
+  return new Promise((resolve, reject) => {
+    let buffer = Buffer.alloc(0);
+    const timer = setTimeout(() => finish(new Error("Timed out waiting for a bridge WebSocket message.")), timeoutMs);
+
+    function finish(error, value) {
+      clearTimeout(timer);
+      socket.off("data", onData);
+      if (error) reject(error);
+      else resolve(value);
+    }
+
+    function onData(chunk) {
+      buffer = Buffer.concat([buffer, chunk]);
+      while (buffer.length >= 2) {
+        const first = buffer[0];
+        const second = buffer[1];
+        const opcode = first & 0x0f;
+        const masked = Boolean(second & 0x80);
+        let length = second & 0x7f;
+        let offset = 2;
+
+        if (length === 126) {
+          if (buffer.length < 4) return;
+          length = buffer.readUInt16BE(2);
+          offset = 4;
+        } else if (length === 127) {
+          if (buffer.length < 10) return;
+          const wide = buffer.readBigUInt64BE(2);
+          if (wide > BigInt(Number.MAX_SAFE_INTEGER)) {
+            finish(new Error("Bridge WebSocket frame is too large."));
+            return;
+          }
+          length = Number(wide);
+          offset = 10;
+        }
+
+        let mask;
+        if (masked) {
+          if (buffer.length < offset + 4) return;
+          mask = buffer.subarray(offset, offset + 4);
+          offset += 4;
+        }
+        if (buffer.length < offset + length) return;
+
+        const payload = Buffer.from(buffer.subarray(offset, offset + length));
+        buffer = buffer.subarray(offset + length);
+        if (mask) {
+          for (let index = 0; index < payload.length; index += 1) {
+            payload[index] ^= mask[index % 4];
+          }
+        }
+        if (opcode !== 0x1) continue;
+
+        try {
+          const message = JSON.parse(payload.toString("utf8"));
+          if (predicate(message)) {
+            finish(null, message);
+            return;
+          }
+        } catch {
+          // Ignore unrelated non-JSON text frames.
+        }
+      }
+    }
+
+    socket.on("data", onData);
+  });
 }
 
 function attemptUpgrade(port, origin) {

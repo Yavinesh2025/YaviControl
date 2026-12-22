@@ -195,9 +195,16 @@ scroll helpers, plus:
 
 ## Extension popup
 
-The toolbar action shows live bridge state, a manual **Reconnect**, and the
-WebSocket URL. The URL is deliberately restricted to `ws://127.0.0.1:<port>/ws`
-or `ws://localhost:<port>/ws`.
+The toolbar action shows live bridge state, a manual **Reconnect**, the
+WebSocket URL, and a locked **Always-on reconnect** policy. The URL is
+deliberately restricted to `ws://127.0.0.1:<port>/ws` or
+`ws://localhost:<port>/ws`.
+
+The service worker reconnects whenever Chrome starts or wakes, retries with a
+1–10 second backoff, enforces an 8-second connection deadline, sends a
+20-second heartbeat, recycles silent sockets after 35 seconds, and keeps a
+durable 30-second recovery alarm. The bridge acknowledges each application
+heartbeat and also runs its own WebSocket-level stale-peer checks.
 
 ## Extension ID
 
@@ -228,7 +235,7 @@ Start with `node tools/yavi.js doctor`.
 | --- | --- |
 | Bridge is not reachable | Run `node bridge/server.js`, or `node tools/launch-chrome.js` for the full stack. |
 | Bridge running, Chrome not connected | Confirm the unpacked extension is enabled, or open the managed profile with `node tools/launch-chrome.js`. |
-| Popup says auto reconnect is paused | Choose **Reconnect**, or re-enable **Auto reconnect** and save. |
+| Extension repeatedly reconnects | Restart the bridge so it is using the same project version, then choose **Reconnect**. Always-on recovery cannot be disabled. |
 | More than one Chrome session connected | Run `doctor`, then set `YAVICONTROL_SESSION_ID` to the session you want. |
 | Port already in use | Reuse the running bridge, or set `YAVICONTROL_PORT` and save the same port in the popup. |
 | Extension updated while popup was open | Close and reopen the popup so it binds to the new service worker. |

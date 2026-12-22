@@ -15,6 +15,12 @@ const DEFAULT_SETTINGS = {
   bridgeUrl: "ws://127.0.0.1:32177/ws",
   autoReconnect: true
 };
+const KEEPALIVE_ALARM = "yavicontrol.keepalive";
+const KEEPALIVE_INTERVAL_MS = 20000;
+const CONNECT_TIMEOUT_MS = 8000;
+const BRIDGE_RESPONSE_TIMEOUT_MS = 35000;
+const MIN_RECONNECT_DELAY_MS = 1000;
+const MAX_RECONNECT_DELAY_MS = 10000;
 const INTERNAL_STORAGE_KEYS = new Set(Object.keys(DEFAULT_SETTINGS));
 
 // High-level tools consumed by Claude Code through the MCP server.
@@ -67,8 +73,10 @@ const CAPABILITIES = ["meta.capabilities", ...BROWSER_TOOLS, ...RAW_COMMANDS];
 
 let socket = null;
 let reconnectTimer = null;
-let reconnectDelayMs = 1000;
+let reconnectDelayMs = MIN_RECONNECT_DELAY_MS;
 let keepAliveTimer = null;
+let connectTimeoutTimer = null;
+let awaitingPongSince = 0;
 let bridgeMessageQueue = Promise.resolve();
 let lastStatus = {
   connected: false,
@@ -76,6 +84,7 @@ let lastStatus = {
   bridgeUrl: DEFAULT_SETTINGS.bridgeUrl,
   lastConnectedAt: null,
   lastDisconnectedAt: null,
+  lastBridgeActivityAt: null,
   lastError: null
 };
 
@@ -87,35 +96,46 @@ chrome.debugger.onDetach.addListener((source) => {
 
 // --- Lifecycle ----------------------------------------------------------
 
-chrome.runtime.onInstalled.addListener(async () => {
-  const existing = await chrome.storage.local.get(Object.keys(DEFAULT_SETTINGS));
-  const updates = {};
-  for (const [key, value] of Object.entries(DEFAULT_SETTINGS)) {
-    if (existing[key] === undefined) {
-      updates[key] = value;
-    }
-  }
-  if (Object.keys(updates).length > 0) {
-    await chrome.storage.local.set(updates);
-  }
-  chrome.alarms.create("yavicontrol.keepalive", { periodInMinutes: 0.5 });
-  connectToBridge();
+chrome.runtime.onInstalled.addListener(() => {
+  void initializeAlwaysOn();
 });
 
 chrome.runtime.onStartup.addListener(() => {
-  chrome.alarms.create("yavicontrol.keepalive", { periodInMinutes: 0.5 });
-  connectToBridge();
+  void initializeAlwaysOn();
 });
 
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === "yavicontrol.keepalive") {
-    if (socket?.readyState === WebSocket.OPEN) {
-      sendToBridge({ type: "ping", at: new Date().toISOString() });
-    } else {
-      connectToBridge();
-    }
+  if (alarm.name !== KEEPALIVE_ALARM) return;
+  if (socket?.readyState === WebSocket.OPEN) {
+    pulseBridgeKeepAlive();
+  } else {
+    void connectToBridge();
   }
 });
+
+async function initializeAlwaysOn() {
+  const existing = await chrome.storage.local.get(Object.keys(DEFAULT_SETTINGS));
+  const updates = {};
+  if (existing.bridgeUrl === undefined) updates.bridgeUrl = DEFAULT_SETTINGS.bridgeUrl;
+  // Always-on is a product invariant. Repair old profiles and any later attempt
+  // to persist the former opt-out state.
+  if (existing.autoReconnect !== true) updates.autoReconnect = true;
+  if (Object.keys(updates).length > 0) {
+    await chrome.storage.local.set(updates);
+  }
+  ensureKeepAliveAlarm();
+  await connectToBridge();
+}
+
+function ensureKeepAliveAlarm() {
+  // Chrome 120+ supports 30-second alarms. This durable alarm survives service
+  // worker suspension and recreates the fast reconnect path when Chrome wakes.
+  try {
+    chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 0.5 });
+  } catch {
+    // Tests and very early worker startup can expose only part of the API.
+  }
+}
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   handleRuntimeMessage(message)
@@ -126,24 +146,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
 // Any browser activity wakes the service worker; piggy-back on it to keep the
 // bridge connection warm. Each handler is a no-op when already connected.
-chrome.tabs.onCreated.addListener(() => connectToBridge());
-chrome.tabs.onUpdated.addListener(() => connectToBridge());
-chrome.windows.onCreated.addListener(() => connectToBridge());
-chrome.webNavigation.onCommitted.addListener(() => connectToBridge());
+chrome.tabs.onCreated.addListener(() => void connectToBridge());
+chrome.tabs.onUpdated.addListener(() => void connectToBridge());
+chrome.windows.onCreated.addListener(() => void connectToBridge());
+chrome.webNavigation.onCommitted.addListener(() => void connectToBridge());
 
-connectToBridge();
-
-// Alarms outlive service-worker restarts, but re-assert the keepalive in case
-// the profile lost it (e.g. after an alarm-storage wipe).
-try {
-  chrome.alarms.get("yavicontrol.keepalive", (alarm) => {
-    if (!alarm) {
-      chrome.alarms.create("yavicontrol.keepalive", { periodInMinutes: 0.5 });
-    }
-  });
-} catch {
-  // Callback form unavailable in some test harnesses; onInstalled/onStartup cover it.
-}
+// Top-level initialization runs every time Chrome revives this service worker.
+void initializeAlwaysOn();
 
 // --- Runtime messages (popup) -------------------------------------------
 
@@ -165,29 +174,23 @@ async function handleRuntimeMessage(message) {
     const previous = await getSettings();
     const next = {
       bridgeUrl: normalizeBridgeUrl(message.bridgeUrl),
-      autoReconnect: Boolean(message.autoReconnect)
+      autoReconnect: true
     };
     await chrome.storage.local.set(next);
 
     if (next.bridgeUrl !== previous.bridgeUrl) {
-      reconnectDelayMs = 1000;
+      reconnectDelayMs = MIN_RECONNECT_DELAY_MS;
       closeSocket();
       await connectToBridge({ force: true });
-    } else if (next.autoReconnect) {
-      await connectToBridge();
     } else {
-      clearTimeout(reconnectTimer);
-      reconnectTimer = null;
-      if (!lastStatus.connected) {
-        setActionState("paused");
-      }
+      await connectToBridge();
     }
 
     return { ok: true, settings: next };
   }
 
   if (message.type === "reconnect") {
-    reconnectDelayMs = 1000;
+    reconnectDelayMs = MIN_RECONNECT_DELAY_MS;
     closeSocket();
     await connectToBridge({ force: true });
     return { ok: true, status: { ...lastStatus } };
@@ -198,7 +201,7 @@ async function handleRuntimeMessage(message) {
 
 async function getSettings() {
   const settings = await chrome.storage.local.get(DEFAULT_SETTINGS);
-  return { ...DEFAULT_SETTINGS, ...settings };
+  return { ...DEFAULT_SETTINGS, ...settings, autoReconnect: true };
 }
 
 function normalizeBridgeUrl(raw) {
@@ -283,20 +286,29 @@ async function connectToBridge({ force = false } = {}) {
   } catch (error) {
     updateDisconnectedStatus(error);
     setActionState("offline", lastStatus.lastError);
-    scheduleReconnect();
+    void scheduleReconnect();
     return;
   }
 
+  clearConnectTimeout();
+  connectTimeoutTimer = setTimeout(() => {
+    recycleSocket(nextSocket, new Error("Bridge connection timed out after " + CONNECT_TIMEOUT_MS + "ms."));
+  }, CONNECT_TIMEOUT_MS);
+
   nextSocket.addEventListener("open", () => {
     if (socket !== nextSocket) return;
+    clearConnectTimeout();
+    awaitingPongSince = 0;
+    const connectedAt = new Date().toISOString();
     lastStatus = {
       ...lastStatus,
       connected: true,
       connecting: false,
-      lastConnectedAt: new Date().toISOString(),
+      lastConnectedAt: connectedAt,
+      lastBridgeActivityAt: connectedAt,
       lastError: null
     };
-    reconnectDelayMs = 1000;
+    reconnectDelayMs = MIN_RECONNECT_DELAY_MS;
     setActionState("connected");
     sendToBridge({
       type: "hello",
@@ -310,6 +322,7 @@ async function connectToBridge({ force = false } = {}) {
 
   nextSocket.addEventListener("message", (event) => {
     if (socket !== nextSocket) return;
+    markBridgeActivity();
     bridgeMessageQueue = bridgeMessageQueue
       .then(() => {
         if (socket !== nextSocket) return;
@@ -322,27 +335,41 @@ async function connectToBridge({ force = false } = {}) {
 
   nextSocket.addEventListener("error", () => {
     if (socket !== nextSocket) return;
-    updateDisconnectedStatus(new Error("WebSocket connection failed."));
-    setActionState("offline", lastStatus.lastError);
+    recycleSocket(nextSocket, new Error("WebSocket connection failed."));
   });
 
   nextSocket.addEventListener("close", () => {
     if (socket !== nextSocket) return;
     socket = null;
+    clearConnectTimeout();
     updateDisconnectedStatus();
     stopKeepAlive();
-    setActionState(settings.autoReconnect ? "offline" : "paused", lastStatus.lastError);
-    scheduleReconnect();
+    setActionState("offline", lastStatus.lastError);
+    void scheduleReconnect();
   });
 }
 
 function startKeepAlive() {
   stopKeepAlive();
-  keepAliveTimer = setInterval(() => {
-    if (socket?.readyState === WebSocket.OPEN) {
-      sendToBridge({ type: "ping", at: new Date().toISOString() });
-    }
-  }, 20000);
+  pulseBridgeKeepAlive();
+  keepAliveTimer = setInterval(pulseBridgeKeepAlive, KEEPALIVE_INTERVAL_MS);
+}
+
+function pulseBridgeKeepAlive() {
+  const activeSocket = socket;
+  if (activeSocket?.readyState !== WebSocket.OPEN) return;
+
+  const now = Date.now();
+  if (awaitingPongSince && now - awaitingPongSince > BRIDGE_RESPONSE_TIMEOUT_MS) {
+    recycleSocket(activeSocket, new Error("Bridge heartbeat timed out; reconnecting."));
+    return;
+  }
+
+  if (!awaitingPongSince) awaitingPongSince = now;
+  const sent = sendToSocket(activeSocket, { type: "ping", at: new Date(now).toISOString() });
+  if (!sent) {
+    recycleSocket(activeSocket, new Error("Bridge heartbeat could not be sent; reconnecting."));
+  }
 }
 
 function stopKeepAlive() {
@@ -350,11 +377,43 @@ function stopKeepAlive() {
     clearInterval(keepAliveTimer);
     keepAliveTimer = null;
   }
+  awaitingPongSince = 0;
+}
+
+function clearConnectTimeout() {
+  if (connectTimeoutTimer) {
+    clearTimeout(connectTimeoutTimer);
+    connectTimeoutTimer = null;
+  }
+}
+
+function markBridgeActivity() {
+  awaitingPongSince = 0;
+  lastStatus = {
+    ...lastStatus,
+    lastBridgeActivityAt: new Date().toISOString()
+  };
+}
+
+function recycleSocket(targetSocket, error) {
+  if (socket !== targetSocket) return;
+  socket = null;
+  clearConnectTimeout();
+  stopKeepAlive();
+  updateDisconnectedStatus(error);
+  setActionState("offline", lastStatus.lastError);
+  try {
+    targetSocket.close();
+  } catch {
+    // The reconnect scheduler below is the authoritative recovery path.
+  }
+  void scheduleReconnect();
 }
 
 function closeSocket() {
   clearTimeout(reconnectTimer);
   reconnectTimer = null;
+  clearConnectTimeout();
   stopKeepAlive();
   const previousSocket = socket;
   socket = null;
@@ -382,7 +441,7 @@ async function scheduleReconnect() {
     reconnectTimer = null;
     connectToBridge();
   }, reconnectDelayMs);
-  reconnectDelayMs = Math.min(reconnectDelayMs * 2, 10000);
+  reconnectDelayMs = Math.min(reconnectDelayMs * 2, MAX_RECONNECT_DELAY_MS);
 }
 
 function updateDisconnectedStatus(error) {
@@ -391,7 +450,9 @@ function updateDisconnectedStatus(error) {
     connected: false,
     connecting: false,
     lastDisconnectedAt: new Date().toISOString(),
-    lastError: error ? serializeError(error).message : lastStatus.lastError
+    lastError: error
+      ? serializeError(error).message
+      : (lastStatus.lastError || "Bridge connection closed; reconnecting.")
   };
 }
 
@@ -407,6 +468,10 @@ async function handleBridgeMessage(raw, sourceSocket) {
         details: serializeError(error)
       }
     });
+    return;
+  }
+
+  if (message.type === "pong") {
     return;
   }
 

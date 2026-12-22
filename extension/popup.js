@@ -31,7 +31,6 @@ let feedbackTimer = null;
 ui.form.addEventListener("submit", saveSettings);
 ui.bridgeUrl.addEventListener("input", handleSettingsEdit);
 ui.bridgeUrl.addEventListener("blur", () => validateBridgeUrl({ showError: true }));
-ui.autoReconnect.addEventListener("change", handleSettingsEdit);
 ui.reset.addEventListener("click", discardChanges);
 ui.reconnect.addEventListener("click", reconnect);
 ui.copyCommand.addEventListener("click", copyStartCommand);
@@ -88,16 +87,16 @@ async function saveSettings(event) {
     const response = await sendRuntimeMessage({
       type: "settings",
       bridgeUrl: validation.value,
-      autoReconnect: ui.autoReconnect.checked
+      autoReconnect: true
     });
     assertOk(response);
 
     savedSettings = {
       bridgeUrl: response.settings?.bridgeUrl || validation.value,
-      autoReconnect: Boolean(response.settings?.autoReconnect)
+      autoReconnect: true
     };
     ui.bridgeUrl.value = savedSettings.bridgeUrl;
-    ui.autoReconnect.checked = savedSettings.autoReconnect;
+    ui.autoReconnect.checked = true;
     dirty = false;
     clearFieldError();
     showFeedback("Settings saved.", "success");
@@ -137,7 +136,7 @@ async function reconnect() {
 function discardChanges() {
   if (!savedSettings || busyAction) return;
   ui.bridgeUrl.value = savedSettings.bridgeUrl;
-  ui.autoReconnect.checked = savedSettings.autoReconnect;
+  ui.autoReconnect.checked = true;
   dirty = false;
   clearFieldError();
   showFeedback("Unsaved changes discarded.", "neutral");
@@ -151,20 +150,19 @@ function handleSettingsEdit() {
 }
 
 function updateDirtyState() {
-  dirty = Boolean(savedSettings) && (
-    ui.bridgeUrl.value.trim() !== savedSettings.bridgeUrl ||
-    ui.autoReconnect.checked !== savedSettings.autoReconnect
-  );
+  dirty = Boolean(savedSettings) &&
+    ui.bridgeUrl.value.trim() !== savedSettings.bridgeUrl;
   updateControls();
 }
 
 function hydrateSettings(status) {
   savedSettings = {
     bridgeUrl: status.bridgeUrl,
-    autoReconnect: Boolean(status.autoReconnect)
+    autoReconnect: true
   };
   ui.bridgeUrl.value = savedSettings.bridgeUrl;
-  ui.autoReconnect.checked = savedSettings.autoReconnect;
+  ui.autoReconnect.checked = true;
+  ui.autoReconnect.disabled = true;
   hydrated = true;
   dirty = false;
   clearFieldError();
@@ -182,10 +180,8 @@ async function refreshStatus({ hydrate = false } = {}) {
       throw new Error("The extension returned an invalid status response.");
     }
 
-    const settingsChanged = savedSettings && (
-      status.bridgeUrl !== savedSettings.bridgeUrl ||
-      Boolean(status.autoReconnect) !== savedSettings.autoReconnect
-    );
+    const settingsChanged = savedSettings &&
+      status.bridgeUrl !== savedSettings.bridgeUrl;
     if (!hydrated || hydrate || (!dirty && settingsChanged)) {
       hydrateSettings(status);
     }
@@ -346,6 +342,7 @@ function setBusy(action) {
 function updateControls() {
   const unavailable = !hydrated || Boolean(busyAction);
   ui.fieldset.disabled = unavailable;
+  ui.autoReconnect.disabled = true;
   ui.save.disabled = unavailable || !dirty || !ui.bridgeUrl.validity.valid;
   ui.reset.disabled = unavailable || !dirty;
   ui.reconnect.disabled = unavailable || dirty;

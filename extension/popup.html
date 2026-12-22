@@ -57,12 +57,12 @@
 
           <label class="switch-row" for="autoReconnect">
             <span class="switch-control">
-              <input id="autoReconnect" type="checkbox">
+              <input id="autoReconnect" type="checkbox" checked disabled aria-describedby="autoReconnectHelp">
               <span class="switch-track" aria-hidden="true"></span>
             </span>
             <span class="switch-copy">
-              <span class="switch-title">Auto reconnect</span>
-              <span class="switch-description">Keep trying when the bridge restarts or Chrome wakes.</span>
+              <span class="switch-title">Always-on reconnect</span>
+              <span id="autoReconnectHelp" class="switch-description">Required for automatic recovery when the bridge restarts or Chrome wakes.</span>
             </span>
           </label>
 
