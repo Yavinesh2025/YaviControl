@@ -104,6 +104,11 @@ npx -y -p yavicontrol yavi doctor
 
 Tools use the active tab unless your agent passes a `tabId`. Selectors also find elements inside shadow DOM.
 
+The [YaviControl page on Glama](https://glama.ai/mcp/servers/Yavinesh2025/YaviControl) shows each tool's full
+description and a quality rating.
+
+[![YaviControl MCP server on Glama](https://glama.ai/mcp/servers/Yavinesh2025/YaviControl/badges/score.svg)](https://glama.ai/mcp/servers/Yavinesh2025/YaviControl)
+
 ## How it compares
 
 Several tools can connect an AI agent to a signed-in Chrome. They differ in what they open by default and what you
