@@ -6,7 +6,7 @@ starting in an empty browser.
 
 [Install](#install) · [Example prompts](#example-prompts) · [Tools](#tools) · [How it compares](#how-it-compares) · [Security](#security) · [Troubleshooting](#troubleshooting)
 
-![YaviControl adds and submits a RM 48 taxi expense in a tab that was already open and signed in](docs/media/yavicontrol-demo.gif)
+![YaviControl adds and submits a RM 48 taxi expense in a tab that was already open and signed in](https://raw.githubusercontent.com/Yavinesh2025/YaviControl/main/docs/media/yavicontrol-demo.gif)
 
 *A scripted run of real YaviControl commands on a local demo page.*
 
@@ -24,28 +24,18 @@ You need [Google Chrome](https://www.google.com/chrome/) 116 or newer and [Node.
 YaviControl is tested on Windows 11. The code also covers macOS and Linux, but that is untested so far, and reports
 are welcome.
 
-### 1. Download YaviControl
-
-```bash
-git clone https://github.com/Yavinesh2025/YaviControl.git
-cd YaviControl
-npm install
-```
-
-### 2. Connect your agent
-
-Run the command for your agent in the YaviControl folder. It works in PowerShell, Bash and Zsh.
+### 1. Connect your agent
 
 **Claude Code**
 
 ```bash
-claude mcp add --scope user yavicontrol -- node "$PWD/mcp/server.js"
+claude mcp add --scope user yavicontrol -- npx -y yavicontrol
 ```
 
 **Codex**
 
 ```bash
-codex mcp add yavicontrol -- node "$PWD/mcp/server.js"
+codex mcp add yavicontrol -- npx -y yavicontrol
 ```
 
 **Claude Desktop, Cursor and other MCP clients**
@@ -54,20 +44,22 @@ codex mcp add yavicontrol -- node "$PWD/mcp/server.js"
 {
   "mcpServers": {
     "yavicontrol": {
-      "command": "node",
-      "args": ["C:/path/to/YaviControl/mcp/server.js"]
+      "command": "npx",
+      "args": ["-y", "yavicontrol"]
     }
   }
 }
 ```
 
-### 3. Choose which Chrome it uses
+### 2. Choose which Chrome it uses
 
 **Your everyday Chrome, with your logins.** Read [Security](#security) first, because an agent in this Chrome can act
 as you on every site you are signed in to.
 
-1. Open `chrome://extensions` and turn on **Developer mode**.
-2. Choose **Load unpacked** and select the `extension` folder inside YaviControl.
+1. Download `yavicontrol-extension-1.0.2.zip` from the
+   [latest release](https://github.com/Yavinesh2025/YaviControl/releases/latest) and unzip it to a folder you will keep.
+2. Open `chrome://extensions` and turn on **Developer mode**.
+3. Choose **Load unpacked** and select that folder.
 
 The toolbar icon shows a green **ON** badge when it is connected.
 
@@ -75,7 +67,7 @@ The toolbar icon shows a green **ON** badge when it is connected.
 browser, YaviControl opens Chrome with its own profile. It starts with no logins, and sites you sign in to there stay
 signed in.
 
-### 4. Try it
+### 3. Try it
 
 Restart your agent and ask:
 
@@ -84,7 +76,7 @@ Restart your agent and ask:
 If that does not work, this command shows which part is not connected:
 
 ```bash
-node tools/yavi.js doctor
+npx -y -p yavicontrol yavi doctor
 ```
 
 ## Example prompts
@@ -157,14 +149,14 @@ Set these as environment variables for the MCP server.
 | Setting | What it does |
 | --- | --- |
 | `YAVICONTROL_AUTOLAUNCH=0` | Never open the separate Chrome profile. Use this if you only want your everyday Chrome |
-| `YAVICONTROL_SESSION_ID` | Choose one Chrome when several are connected. `node tools/yavi.js doctor` lists them |
+| `YAVICONTROL_SESSION_ID` | Choose one Chrome when several are connected. `npx -y -p yavicontrol yavi doctor` lists them |
 | `YAVICONTROL_PORT` | Use a port other than 32177 with your everyday Chrome. Save the same port in the extension's popup |
 | `CHROME_PATH` | Where Chrome is, if YaviControl cannot find it |
 
 In Claude Code, add a setting like this:
 
 ```bash
-claude mcp add --env YAVICONTROL_AUTOLAUNCH=0 --scope user yavicontrol -- node "$PWD/mcp/server.js"
+claude mcp add --env YAVICONTROL_AUTOLAUNCH=0 --scope user yavicontrol -- npx -y yavicontrol
 ```
 
 ## How it works
@@ -192,8 +184,14 @@ Command line, your scripts ──HTTP──────────────�
 
 ## Use it from the terminal or your own scripts
 
-Your agent starts the bridge for you. Without an agent, run `npm start` in the YaviControl folder and leave it open.
-Then use the command line tool:
+```bash
+git clone https://github.com/Yavinesh2025/YaviControl.git
+cd YaviControl
+npm install
+npm start      # starts the bridge, unless an agent already has
+```
+
+Then, in a second terminal:
 
 ```bash
 node tools/yavi.js doctor
@@ -239,11 +237,11 @@ On Windows you can double-click `start-yavichrome.cmd` instead. The profile is k
 
 ## Troubleshooting
 
-Start with `node tools/yavi.js doctor`.
+Start with `npx -y -p yavicontrol yavi doctor`, or `node tools/yavi.js doctor` in a cloned copy.
 
 | Problem | What to do |
 | --- | --- |
-| The bridge is not reachable | Restart your agent, or run `npm start`. |
+| The bridge is not reachable | Restart your agent, or run `node bridge/server.js` in a cloned copy. |
 | The bridge runs but Chrome is not connected | Check that the extension is turned on in `chrome://extensions`, then choose **Reconnect** in its popup. |
 | The extension keeps reconnecting | Restart the bridge so that it runs the same version as the extension. |
 | More than one Chrome is connected | Run `doctor`, then set `YAVICONTROL_SESSION_ID` to the one you want. |
@@ -252,6 +250,7 @@ Start with `node tools/yavi.js doctor`.
 | "could not be brought to the front" | Unlock the screen or show the Chrome window, then try again. |
 | `browser_evaluate` is blocked on a site | The site's security policy blocks it. Use `debugger.eval` there. |
 | A `chrome://` page does not respond | Chrome blocks extensions on its own pages and in the Web Store. Go to a normal page first. |
+| PowerShell says `unknown option '-y'` | Put the two dashes in quotes: `'--'`. |
 | The popup stops responding after an update | Close it and open it again. |
 
 If a problem stays, [open an issue](https://github.com/Yavinesh2025/YaviControl/issues/new) with your operating system,
@@ -264,6 +263,12 @@ npm install
 npm run check          # static checks, regression tests and an isolated bridge test
 npm run test:package   # builds the npm package, installs it and starts it
 node tools/launch-chrome.js --temp-profile --exit-after-verify   # full test in a temporary Chrome profile
+```
+
+To use your own copy, point your agent at it:
+
+```bash
+claude mcp add --scope user yavicontrol -- node "/path/to/YaviControl/mcp/server.js"
 ```
 
 The extension ID is always `kjgcjhjkedeiliffkaajbmbaenifdcna`. Chrome derives it from the public key in
