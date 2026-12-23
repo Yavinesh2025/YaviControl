@@ -280,7 +280,7 @@ const tools = [
   {
     name: "browser_click",
     description:
-      "Click on the page. Works on any website, any element. Clicks are TRUSTED by default: real browser input via CDP (works on reCAPTCHA, Stripe, Turnstile, React, etc.), falling back to synthetic in-page events automatically if the debugger is unavailable.\n" +
+      "Click on the page. Works on any website, any element. Clicks are TRUSTED by default: real browser input via CDP (works on Stripe, React, etc.), falling back to synthetic in-page events automatically if the debugger is unavailable.\n" +
       "- Provide `selector` (CSS) OR `x`+`y` (CSS viewport pixels). Selector resolution pierces open shadow roots.\n" +
       "- `x`/`y` match browser_screenshot image pixels 1:1 because screenshots are auto-scaled to CSS pixels.\n" +
       "- `button`: 'left' (default), 'middle', or 'right'.\n" +
