@@ -1,5 +1,7 @@
 # Chrome MCP Server for Claude Code and Codex: YaviControl
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-yavinesh2025-yavicontrol-3f41919b/badge.svg)](https://www.tensorblock.co/mcp/servers/github-yavinesh2025-yavicontrol-3f41919b)
+
 YaviControl is an **MCP server and Chrome extension** that lets Claude Code, Codex and other AI agents use
 **the Chrome you are already signed in to**. Your agent works in your real tabs, with your logins, instead of
 starting in an empty browser.
