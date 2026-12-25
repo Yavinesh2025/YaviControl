@@ -56,7 +56,7 @@ codex mcp add yavicontrol -- npx -y yavicontrol
 **Your everyday Chrome, with your logins.** Read [Security](#security) first, because an agent in this Chrome can act
 as you on every site you are signed in to.
 
-1. Download `yavicontrol-extension-1.0.2.zip` from the
+1. Download `yavicontrol-extension-1.0.4.zip` from the
    [latest release](https://github.com/Yavinesh2025/YaviControl/releases/latest) and unzip it to a folder you will keep.
 2. Open `chrome://extensions` and turn on **Developer mode**.
 3. Choose **Load unpacked** and select that folder.
@@ -177,10 +177,11 @@ Command line, your scripts ──HTTP──────────────�
 - **Clicks that land.** A click waits until its target has stopped moving, so it does not miss on a page that is still
   scrolling.
 - **Hidden windows.** Chrome stops drawing a window that is minimised or fully covered. Clicks and typing still work
-  there. `browser_screenshot`, and `browser_scroll` with `trusted: true`, need a drawn page, so they bring Chrome to
-  the front. The lower-level calls that need one (`Page.captureScreenshot`, a `mouseWheel` event and
-  `tabs.captureVisibleTab`) leave the window where it is. On a page that is not on screen they are stopped after a
-  few seconds, and the reply says why.
+  there. Chrome ignores real clicks and keys on a page it has never drawn, so a page that was opened out of sight is
+  drawn once first, without showing the window. `browser_screenshot`, and `browser_scroll` with `trusted: true`,
+  need a drawn page, so they bring Chrome to the front. The lower-level calls that need one
+  (`Page.captureScreenshot`, a `mouseWheel` event and `tabs.captureVisibleTab`) leave the window where it is. On a
+  page that is not on screen they are stopped after a few seconds, and the reply says why.
 - **Time limits.** Commands run one at a time. Quick actions such as clicks and screenshots, also lower-level ones,
   are stopped after 20 seconds, and everything else just under the caller's own timeout (45 seconds by default). The
   next command then runs.
@@ -256,6 +257,7 @@ Start with `npx -y -p yavicontrol yavi doctor`, or `node tools/yavi.js doctor` i
 | "did not finish within N seconds" | The page was busy or showing a pop-up box. Look at the tab, then try again. |
 | "could not be brought to the front" | Unlock the screen or show the Chrome window, then try again. |
 | "Chrome is not drawing this page" | The tab is in the background, or its window is minimised, covered or behind a locked screen. Do what the reply says, then try again. |
+| "Chrome has not drawn this page yet" | The page was opened while Chrome was hidden, and Chrome could not draw it. Show the Chrome window, then try again. |
 | `browser_evaluate` is blocked on a site | The site's security policy blocks it. Use `debugger.eval` there. |
 | A `chrome://` page does not respond | Chrome blocks extensions on its own pages and in the Web Store. Go to a normal page first. |
 | PowerShell says `unknown option '-y'` | Put the two dashes in quotes: `'--'`. |

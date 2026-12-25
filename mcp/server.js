@@ -422,7 +422,7 @@ const tools = [
 // --- MCP server wiring ---------------------------------------------------
 
 const server = new Server(
-  { name: "yavicontrol", version: "1.0.3" },
+  { name: "yavicontrol", version: "1.0.4" },
   { capabilities: { tools: {} } }
 );
 
