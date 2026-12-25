@@ -138,6 +138,7 @@ for (const relativePath of [
   "extension/popup.js",
   "bridge/server.js",
   "mcp/server.js",
+  "tools/ci.js",
   "tools/launch-chrome.js",
   "tools/smoke.js",
   "tools/test.js",

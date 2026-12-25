@@ -37,5 +37,8 @@ CLAUDE.md
 # Build output
 dist/
 
+# Local CI: the last commit that passed every check
+.ci/
+
 # Screenshots produced by the CLI
 yavicontrol-screenshot.png
