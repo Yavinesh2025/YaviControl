@@ -1,6 +1,6 @@
 {
   "name": "yavicontrol",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "mcpName": "io.github.Yavinesh2025/yavicontrol",
   "description": "Let Claude Code and OpenAI Codex control the Chrome you are already signed in to: an MCP server, a local bridge and a Chrome extension.",
   "type": "commonjs",

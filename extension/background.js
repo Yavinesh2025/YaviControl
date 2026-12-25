@@ -27,6 +27,11 @@ const MAX_RECONNECT_DELAY_MS = 10000;
 const QUICK_COMMAND_LIMIT_MS = 20000;
 const DEFAULT_COMMAND_LIMIT_MS = 44000;
 const COMMAND_REPLY_MARGIN_MS = 1000;
+// Chrome only draws a tab that is on screen, and a call that waits for that
+// drawing never gives up by itself. Such a call gets this long before the tab
+// is looked at, and is looked at again every second after that.
+const DRAWING_FIRST_LOOK_MS = 3000;
+const DRAWING_NEXT_LOOK_MS = 1000;
 const INTERNAL_STORAGE_KEYS = new Set(Object.keys(DEFAULT_SETTINGS));
 
 // High-level tools consumed by Claude Code through the MCP server.
@@ -94,6 +99,27 @@ const UNQUEUED_COMMANDS = new Set([
   "tabs.query",
   "windows.getAll"
 ]);
+
+// Raw debugger calls that only answer once Chrome has drawn the page. A wheel
+// turn is one more, told apart by its type in waitsForDrawing. Each was seen to
+// wait without end on a tab that was not on screen.
+const DRAWING_METHODS = new Set(["Page.captureScreenshot", "Input.synthesizePinchGesture"]);
+
+// Why Chrome is not drawing a tab, and what a raw caller can do about it.
+const NOT_DRAWN = {
+  background: {
+    why: "its tab is in the background of the window",
+    fix: "Make it the active tab first (tabs.update with active true)."
+  },
+  minimized: {
+    why: "its window is minimized",
+    fix: "Restore the window first (windows.update with state normal)."
+  },
+  hidden: {
+    why: "its window is covered, or the screen is locked or off",
+    fix: "Show the Chrome window first. browser_screenshot brings it forward by itself."
+  }
+};
 
 const DIALOG_HELP = "Answer it with browser_press_key: Enter accepts, Escape cancels.";
 
@@ -554,8 +580,8 @@ async function handleBridgeMessage(message, sourceSocket) {
     if (Number.isFinite(remainingMs) && remainingMs <= 0) {
       throw new Error("Command expired before the extension could start it.");
     }
-    const limitMs = commandLimitMs(message.command, remainingMs);
     const params = { ...(message.params || {}) };
+    const limitMs = commandLimitMs(message.command, params, remainingMs);
     if (message.command === "browser_wait_for") {
       // Let the page report "not found" itself, just before the hard limit.
       params.timeoutMs = Math.min(
@@ -588,13 +614,26 @@ function sendToSocket(targetSocket, payload) {
 
 // --- Command limits -----------------------------------------------------
 
-function commandLimitMs(command, remainingMs) {
+function commandLimitMs(command, params, remainingMs) {
   const untilBridgeGivesUp = Number.isFinite(remainingMs)
     ? remainingMs - Math.min(COMMAND_REPLY_MARGIN_MS, remainingMs / 10)
     : DEFAULT_COMMAND_LIMIT_MS;
-  return QUICK_COMMANDS.has(command)
+  // A raw screenshot or wheel turn is as quick as browser_screenshot when it
+  // works, so one that hangs must not hold the line for longer either.
+  return QUICK_COMMANDS.has(command) || waitsForDrawing(command, params)
     ? Math.min(QUICK_COMMAND_LIMIT_MS, untilBridgeGivesUp)
     : untilBridgeGivesUp;
+}
+
+// True for the raw calls that only answer once Chrome has drawn the page: a
+// screenshot, a real wheel turn or a pinch.
+function waitsForDrawing(command, params) {
+  if (command === "tabs.captureVisibleTab") return true;
+  if (command === "chrome.call") return params?.path === "tabs.captureVisibleTab";
+  if (command !== "debugger.command") return false;
+  const method = params?.method || params?.command;
+  const type = (params?.commandParams || params?.params)?.type;
+  return DRAWING_METHODS.has(method) || (method === "Input.dispatchMouseEvent" && type === "mouseWheel");
 }
 
 // Run one command, but let it be ended from outside: by its time limit, by a
@@ -695,7 +734,8 @@ async function executeCommand(command, params, run) {
       return chrome.tabs.reload(params.tabId, params.reloadProperties || {});
 
     case "tabs.captureVisibleTab":
-      return chrome.tabs.captureVisibleTab(params.windowId, params.options || { format: "png" });
+      return whileWindowDrawn(run, params.windowId, () =>
+        chrome.tabs.captureVisibleTab(params.windowId, params.options || { format: "png" }));
 
     case "windows.getAll":
       return chrome.windows.getAll(params);
@@ -716,7 +756,7 @@ async function executeCommand(command, params, run) {
       return attachDebugger(params);
 
     case "debugger.command":
-      return sendDebuggerCommand(params);
+      return sendRawDebuggerCommand(params, run);
 
     case "debugger.eval":
       return evaluateWithDebugger(params);
@@ -752,7 +792,7 @@ async function executeCommand(command, params, run) {
       return clearAutomationStorage();
 
     case "chrome.call":
-      return callChromeApi(params);
+      return callChromeApi(params, run);
 
     default:
       throw new Error(`Unsupported command: ${command}`);
@@ -840,10 +880,73 @@ async function bringTabIntoView(tab) {
   await chrome.windows.update(tab.windowId, { state: state === "minimized" ? "normal" : state });
   if (await isShownWithin(2000)) return;
 
-  throw new Error(
-    "Chrome is hidden and could not be brought to the front (the screen may be locked). " +
-    "Show the Chrome window, then try again."
+  throw notShownError();
+}
+
+// For browser_screenshot and a trusted browser_scroll, which had the window
+// brought forward and still were not drawn.
+function notShownError(reason) {
+  return new Error(reason === "background"
+    ? "The tab went to the background before Chrome had drawn it. Use browser_switch_tab, then try again."
+    : "Chrome is hidden and could not be brought to the front (the screen may be locked). " +
+      "Show the Chrome window, then try again.");
+}
+
+// For the raw calls, which leave the window where it is.
+function notDrawnError(call, reason, detached) {
+  const { why, fix } = NOT_DRAWN[reason];
+  return new Error(
+    `${call} was stopped, because Chrome is not drawing this page: ${why}. ${fix}` +
+    (detached ? " The debugger was detached from the tab, so emulation settings are back to normal." : "")
   );
+}
+
+// Why Chrome is not drawing a tab: a key of NOT_DRAWN, or null when the tab is
+// on screen or that cannot be told.
+async function whyNotDrawn(tabId) {
+  const tab = await chrome.tabs.get(tabId);
+  if (!tab.active) return "background";
+  const { state } = await chrome.windows.get(tab.windowId);
+  if (state === "minimized") return "minimized";
+  return (await pageVisibility(tabId)) === "hidden" ? "hidden" : null;
+}
+
+// Runs a call that only answers once Chrome has drawn the page. On a tab that
+// is not on screen that never happens, and the call would hold up every other
+// client until the command's time limit. So after a short wait the tab is
+// looked at, and the command is stopped with the reason if Chrome is not
+// drawing it. A page that is on screen keeps its full time.
+async function whileDrawn(run, tabId, explain, call) {
+  if (!run) return call();
+  let timer = null;
+  let answered = false;
+  const look = async () => {
+    if (answered || run.ended) return;
+    const reason = await whyNotDrawn(tabId).catch(() => null);
+    if (answered || run.ended) return;
+    if (reason) {
+      abandonRun(run, explain(reason));
+    } else {
+      timer = setTimeout(look, DRAWING_NEXT_LOOK_MS);
+    }
+  };
+  timer = setTimeout(look, DRAWING_FIRST_LOOK_MS);
+  try {
+    return await call();
+  } finally {
+    answered = true;
+    clearTimeout(timer);
+  }
+}
+
+// The same for tabs.captureVisibleTab, which is given a window and captures the
+// tab that is active in it.
+async function whileWindowDrawn(run, windowId, call) {
+  const [tab] = await chrome.tabs.query(
+    typeof windowId === "number" ? { active: true, windowId } : { active: true, lastFocusedWindow: true }
+  ).catch(() => []);
+  if (!tab) return call();
+  return whileDrawn(run, tab.id, (reason) => notDrawnError("tabs.captureVisibleTab", reason, false), call);
 }
 
 function requireNumber(value, name) {
@@ -919,35 +1022,39 @@ async function screenshot(params, run) {
     );
   }
   await bringTabIntoView(tab);
-  let dataUrl;
-  try {
-    dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "png" });
-  } catch (captureError) {
-    // Chrome can return "image readback failed" for an otherwise healthy,
-    // visible tab (notably after window/profile transitions). CDP captures the
-    // same visible viewport from the page surface and is not affected by that
-    // compositor readback failure.
+  // The window can be covered again, or the screen locked, right after that
+  // check. Chrome then never answers the capture.
+  const dataUrl = await whileDrawn(run, tab.id, notShownError, async () => {
     try {
-      const captured = await sendDebuggerCommand({
-        target: { tabId: tab.id },
-        method: "Page.captureScreenshot",
-        params: {
-          format: "png",
-          fromSurface: true,
-          captureBeyondViewport: false
+      return await chrome.tabs.captureVisibleTab(tab.windowId, { format: "png" });
+    } catch (captureError) {
+      assertStillRunning(run);
+      // Chrome can return "image readback failed" for an otherwise healthy,
+      // visible tab (notably after window/profile transitions). CDP captures the
+      // same visible viewport from the page surface and is not affected by that
+      // compositor readback failure.
+      try {
+        const captured = await sendDebuggerCommand({
+          target: { tabId: tab.id },
+          method: "Page.captureScreenshot",
+          params: {
+            format: "png",
+            fromSurface: true,
+            captureBeyondViewport: false
+          }
+        });
+        if (!captured?.data) {
+          throw new Error("CDP returned no PNG data.");
         }
-      });
-      if (!captured?.data) {
-        throw new Error("CDP returned no PNG data.");
+        return `data:image/png;base64,${captured.data}`;
+      } catch (debuggerError) {
+        throw new Error(
+          `Screenshot capture failed: ${captureError.message}; ` +
+          `CDP fallback failed: ${debuggerError.message}`
+        );
       }
-      dataUrl = `data:image/png;base64,${captured.data}`;
-    } catch (debuggerError) {
-      throw new Error(
-        `Screenshot capture failed: ${captureError.message}; ` +
-        `CDP fallback failed: ${debuggerError.message}`
-      );
     }
-  }
+  });
 
   let viewport = null;
   try {
@@ -1454,13 +1561,13 @@ async function scroll(params, run) {
       });
       const atX = typeof params.atX === "number" ? params.atX : Math.floor((vp?.w || 800) / 2);
       const atY = typeof params.atY === "number" ? params.atY : Math.floor((vp?.h || 600) / 2);
-      await sendInput(run, target, "Input.dispatchMouseEvent", {
+      await whileDrawn(run, tab.id, notShownError, () => sendInput(run, target, "Input.dispatchMouseEvent", {
         type: "mouseWheel",
         x: atX,
         y: atY,
         deltaX: params.x || 0,
         deltaY: params.y || 0
-      });
+      }));
       // Chrome answers while the page is still gliding, so whatever ran next
       // would see it mid-scroll.
       await waitUntilStill(tab.id, { x: atX, y: atY }, run);
@@ -1840,6 +1947,18 @@ async function detachDebugger(params) {
   return { detached: true, target };
 }
 
+// debugger.command as a client sends it. The tab is noted, so that stopping the
+// command detaches the debugger there, which is what makes Chrome drop the call.
+async function sendRawDebuggerCommand(params, run) {
+  const target = await targetFromParams(params);
+  const send = () => sendDebuggerCommand({ ...params, target });
+  if (typeof target.tabId !== "number") return send();
+  if (run) run.tabId = target.tabId;
+  if (!waitsForDrawing("debugger.command", params)) return send();
+  const method = params.method || params.command;
+  return whileDrawn(run, target.tabId, (reason) => notDrawnError(method, reason, true), send);
+}
+
 async function sendDebuggerCommand(params) {
   const target = await targetFromParams(params);
   const method = params.method || params.command;
@@ -1987,7 +2106,7 @@ function assertStorageKeysAreSafe(keys) {
   }
 }
 
-async function callChromeApi(params) {
+async function callChromeApi(params, run) {
   if (!params.path || typeof params.path !== "string") {
     throw new Error("chrome.call requires path, for example tabs.query.");
   }
@@ -2015,7 +2134,9 @@ async function callChromeApi(params) {
   }
 
   const args = Array.isArray(params.args) ? params.args : [];
-  return method.apply(receiver, args);
+  const call = () => method.apply(receiver, args);
+  // The same Chrome call as the tabs.captureVisibleTab command, by its path.
+  return waitsForDrawing("chrome.call", params) ? whileWindowDrawn(run, args[0], call) : call();
 }
 
 function serializeError(error) {

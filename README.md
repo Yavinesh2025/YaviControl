@@ -178,10 +178,12 @@ Command line, your scripts ──HTTP──────────────�
   scrolling.
 - **Hidden windows.** Chrome stops drawing a window that is minimised or fully covered. Clicks and typing still work
   there. `browser_screenshot`, and `browser_scroll` with `trusted: true`, need a drawn page, so they bring Chrome to
-  the front.
-- **Time limits.** Commands run one at a time. Quick actions such as clicks and screenshots are stopped after
-  20 seconds, and everything else just under the caller's own timeout (45 seconds by default). The next command then
-  runs.
+  the front. The lower-level calls that need one (`Page.captureScreenshot`, a `mouseWheel` event and
+  `tabs.captureVisibleTab`) leave the window where it is. On a page that is not on screen they are stopped after a
+  few seconds, and the reply says why.
+- **Time limits.** Commands run one at a time. Quick actions such as clicks and screenshots, also lower-level ones,
+  are stopped after 20 seconds, and everything else just under the caller's own timeout (45 seconds by default). The
+  next command then runs.
 - **Pop-up boxes.** When a click opens an alert, confirm or prompt box, the reply says so. Answer it with
   `browser_press_key`: Enter accepts, Escape cancels.
 - **Reconnects by itself.** The extension reconnects when Chrome starts, the computer wakes up or the bridge restarts.
@@ -253,6 +255,7 @@ Start with `npx -y -p yavicontrol yavi doctor`, or `node tools/yavi.js doctor` i
 | The port is already in use | Use the bridge that is running, or set `YAVICONTROL_PORT` and save the same port in the popup. |
 | "did not finish within N seconds" | The page was busy or showing a pop-up box. Look at the tab, then try again. |
 | "could not be brought to the front" | Unlock the screen or show the Chrome window, then try again. |
+| "Chrome is not drawing this page" | The tab is in the background, or its window is minimised, covered or behind a locked screen. Do what the reply says, then try again. |
 | `browser_evaluate` is blocked on a site | The site's security policy blocks it. Use `debugger.eval` there. |
 | A `chrome://` page does not respond | Chrome blocks extensions on its own pages and in the Web Store. Go to a normal page first. |
 | PowerShell says `unknown option '-y'` | Put the two dashes in quotes: `'--'`. |

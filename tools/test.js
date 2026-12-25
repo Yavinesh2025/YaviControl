@@ -21,6 +21,7 @@ async function main() {
   await testStuckCommands();
   await testPopupBoxes();
   await testHiddenWindow();
+  await testPagesOffScreen();
   await testMovingPage();
   await testBridgeHandshakeGate();
 
@@ -51,7 +52,7 @@ function testStaticUxContract() {
   assert(background.includes("BRIDGE_RESPONSE_TIMEOUT_MS"), "Extension must detect silent bridge sockets.");
   assert(background.includes("pulseBridgeKeepAlive"), "Extension must run a heartbeat watchdog.");
   assert(html.includes('id="autoReconnect" type="checkbox" checked disabled'), "Always-on reconnect must be visibly locked.");
-  assert(background.includes('"Page.captureScreenshot"'), "Screenshots must fall back to CDP readback.");
+  assert(background.includes('method: "Page.captureScreenshot"'), "Screenshots must fall back to CDP readback.");
   checks.staticUxContract = true;
 }
 
@@ -471,6 +472,115 @@ async function testHiddenWindow() {
   checks.hiddenWindow = true;
 }
 
+// Chrome only draws a tab that is on screen. A call that waits for that drawing
+// used to hold the line until its time limit, with every other client behind it.
+// Each case has its own fake Chrome, so that they can wait side by side.
+async function testPagesOffScreen() {
+  const never = () => new Promise(() => {});
+  const start = async () => {
+    const bg = await loadBackground();
+    return { bg, socket: bg.open(), startedAt: Date.now() };
+  };
+  const early = (startedAt) => Date.now() - startedAt < 6000;
+
+  const backgroundTab = async () => {
+    const { bg, socket, startedAt } = await start();
+    bg.tab.active = false;
+    bg.onCdp["Page.captureScreenshot"] = never;
+    const shot = await bg.reply(bg.send(socket, "debugger.command", { method: "Page.captureScreenshot" }, 45000));
+    assert(
+      !shot.ok && shot.error.message.includes("not drawing this page") && shot.error.message.includes("background"),
+      "A raw screenshot of a background tab must be stopped with the reason."
+    );
+    assert(early(startedAt), "It must be stopped long before its time limit.");
+    await delay(20);
+    assert(bg.detachCount === 1, "Stopping it must detach the debugger, so that Chrome drops the call.");
+    assert((await bg.reply(bg.send(socket, "browser_get_content", {}, 5000))).ok, "The next command must run.");
+    bg.context.closeSocket();
+  };
+
+  const pageOnScreen = async () => {
+    const { bg, socket } = await start();
+    bg.onCdp["Page.captureScreenshot"] = never;
+    const slow = bg.send(socket, "debugger.command", { tabId: 1, method: "Page.captureScreenshot" }, 5000);
+    await delay(3500);
+    assert(!bg.answer(slow), "A page that is on screen must keep its full time.");
+    assert((await bg.reply(slow)).error.message.includes("did not finish"), "It must still end at its time limit.");
+
+    const limit = (command, params) => bg.context.commandLimitMs(command, params, 45000);
+    assert(
+      limit("debugger.command", { method: "Page.captureScreenshot" }) === 20000 &&
+        limit("tabs.captureVisibleTab", {}) === 20000 &&
+        limit("chrome.call", { path: "tabs.captureVisibleTab" }) === 20000,
+      "Raw calls that wait for a drawn page must get the short time limit."
+    );
+    assert(
+      limit("debugger.command", { method: "Runtime.evaluate" }) === 44000 &&
+        limit("debugger.command", { method: "Input.dispatchMouseEvent", params: { type: "mousePressed" } }) === 44000,
+      "Other raw calls must keep the long time limit."
+    );
+    bg.context.closeSocket();
+  };
+
+  const coveredWindow = async () => {
+    const { bg, socket, startedAt } = await start();
+    bg.visibility = "hidden";
+    bg.onInput.mouseWheel = never;
+    const wheel = await bg.reply(bg.send(socket, "debugger.command", {
+      tabId: 1,
+      method: "Input.dispatchMouseEvent",
+      params: { type: "mouseWheel", x: 5, y: 5, deltaX: 0, deltaY: 100 }
+    }, 45000));
+    assert(
+      !wheel.ok && wheel.error.message.includes("covered") && early(startedAt),
+      "A raw wheel turn in a covered window must be stopped with the reason."
+    );
+    bg.context.closeSocket();
+  };
+
+  const minimizedWindow = async (command, params) => {
+    const { bg, socket, startedAt } = await start();
+    bg.windowState = "minimized";
+    bg.onCapture = never;
+    const shot = await bg.reply(bg.send(socket, command, params, 45000));
+    assert(
+      !shot.ok && shot.error.message.includes("minimized") && early(startedAt),
+      `${command} on a minimized window must be stopped with the reason.`
+    );
+    bg.context.closeSocket();
+  };
+
+  // The window was brought forward, and is covered again before Chrome draws it.
+  const coveredAgain = async (command, params, hangOn) => {
+    const { bg, socket, startedAt } = await start();
+    hangOn(bg, () => {
+      bg.visibility = "hidden";
+      return never();
+    });
+    const reply = await bg.reply(bg.send(socket, command, params, 19000));
+    assert(
+      !reply.ok && reply.error.message.includes("could not be brought to the front") && early(startedAt),
+      `${command} must say that Chrome is hidden, long before its time limit.`
+    );
+    await delay(20);
+    bg.context.closeSocket();
+    return bg;
+  };
+
+  const [, , , , , , scrolled] = await Promise.all([
+    backgroundTab(),
+    pageOnScreen(),
+    coveredWindow(),
+    minimizedWindow("tabs.captureVisibleTab", { windowId: 10 }),
+    minimizedWindow("chrome.call", { path: "tabs.captureVisibleTab", args: [10] }),
+    coveredAgain("browser_screenshot", {}, (bg, hang) => { bg.onCapture = hang; }),
+    coveredAgain("browser_scroll", { y: 50, trusted: true }, (bg, hang) => { bg.onInput.mouseWheel = hang; })
+  ]);
+  assert(scrolled.detachCount === 1, "A stopped wheel turn must be dropped, so that it cannot scroll later.");
+
+  checks.pagesOffScreen = true;
+}
+
 // Chrome reports a wheel scroll done while the page is still gliding, so a click
 // aimed straight away used to land where its target had been.
 async function testMovingPage() {
@@ -523,10 +633,14 @@ async function loadBackground() {
   const debuggerListeners = [];
   const tab = { id: 1, active: true, status: "complete", url: "https://app.example/", title: "App", windowId: 10 };
   const bg = {
+    tab,
     visibility: "visible",
+    windowState: "normal",
     evaluate: async () => [{ result: { ok: true, value: null } }],
     onInput: {},
+    onCdp: {},
     onPageAction: {},
+    onCapture() {},
     onDetach() {},
     onWindowUpdate() {},
     input: [],
@@ -581,12 +695,12 @@ async function loadBackground() {
       get: async () => tab,
       async captureVisibleTab() {
         bg.capturedWhile.push(bg.visibility);
-        return "data:image/png;base64,AAAA";
+        return (await bg.onCapture()) ?? "data:image/png;base64,AAAA";
       }
     },
     windows: {
       onCreated: event(),
-      get: async () => ({ id: 10, state: "normal" }),
+      get: async () => ({ id: 10, state: bg.windowState }),
       async update(windowId, info) {
         bg.windowUpdates.push(info);
         bg.onWindowUpdate(info);
@@ -619,7 +733,7 @@ async function loadBackground() {
       async sendCommand(target, method, params) {
         bg.cdp.push({ method, params });
         if (method.startsWith("Input.")) bg.input.push(params.type);
-        return bg.onInput[params?.type]?.() ?? {};
+        return (bg.onCdp[method] ?? bg.onInput[params?.type])?.() ?? {};
       }
     },
     action: {
