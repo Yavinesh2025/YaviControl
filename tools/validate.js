@@ -82,6 +82,7 @@ assert(background.includes("BRIDGE_RESPONSE_TIMEOUT_MS"), "Background must detec
 assert(background.includes("pulseBridgeKeepAlive"), "Background must run a heartbeat watchdog.");
 assert(background.includes("runWithLimit(message.command"), "Every bridge command must run with a time limit.");
 assert(background.includes("dropUnfinishedCommands();"), "A new bridge connection must not inherit a stuck command.");
+assert(background.includes("whileDrawn(run"), "Calls that wait for a drawn page must be stopped when the page is not on screen.");
 assert(background.includes('case "browser_press_key":'), "Background must handle trusted key presses.");
 assert(background.includes('"browser_press_key"'), "Capabilities must list browser_press_key.");
 
@@ -124,6 +125,7 @@ assert(tests.includes("popupStateManagement"), "Regression tests must cover popu
 assert(tests.includes("backgroundReconnect"), "Regression tests must cover forced manual reconnect.");
 assert(tests.includes("bridgeHandshakeGate"), "Regression tests must cover the WebSocket hello gate.");
 assert(tests.includes("stuckCommands"), "Regression tests must cover stuck commands.");
+assert(tests.includes("pagesOffScreen"), "Regression tests must cover calls that wait for a page that is not on screen.");
 assert(tests.includes("movingPage"), "Regression tests must cover clicks on a page that is still scrolling.");
 
 const launcher = fs.readFileSync(path.join(root, "tools/launch-chrome.js"), "utf8");
@@ -138,6 +140,7 @@ for (const relativePath of [
   "extension/popup.js",
   "bridge/server.js",
   "mcp/server.js",
+  "tools/ci.js",
   "tools/launch-chrome.js",
   "tools/smoke.js",
   "tools/test.js",
